@@ -1,27 +1,55 @@
-# 블록브릿지 공개 파일 · BlockBridge public files
+# BlockBridge public files
 
-블록브릿지(https://blockbrg.com)가 공개하는 규격 문서와 기본 파일이에요. 이 저장소의 파일은 블록브릿지 저장소에서 자동으로 만들어 올려요. 여기서 직접 고치지 않아요.
+**English** · [한국어](README.ko.md)
 
-Specifications and default files published by BlockBridge (https://blockbrg.com). Everything here is generated automatically from the BlockBridge source repository; please do not edit files here directly.
+Public specifications and default files of BlockBridge (<https://blockbrg.com>) — start here if you are building a voice chat client for BlockBridge.
 
-| 폴더 · Folder | 내용 · Contents | 라이선스 · License |
-|---|---|---|
-| [voice-api/](voice-api/) | 음성 공개 API 문서와 AI 스킬 파일(버전별) · Voice public API docs and AI skill files, per version | CC BY 4.0 |
-| [resourcepack/](resourcepack/) | 리소스팩 기본 파일 · Default resource pack files | MIT |
-| [shaders/](shaders/) | 셰이더 기본 파일 · Default shader files | MIT |
+Everything in this repository is generated automatically from the BlockBridge source repository and published from there. Please do not send changes to files here; they would be overwritten by the next publication.
 
-## 라이선스 · License
+## Contents
 
-- 코드(리소스팩·셰이더 기본 파일)는 MIT, 문서(voice-api/ 와 이 안내 글)는 CC BY 4.0 이에요. 자세한 내용은 [LICENSE](LICENSE) 를 보세요.
-- Code (resource pack and shader default files) is MIT licensed; documentation (voice-api/ and this README) is licensed under CC BY 4.0. See [LICENSE](LICENSE).
+- [What is here](#what-is-here)
+- [Versions and support](#versions-and-support)
+- [Reporting security issues](#reporting-security-issues)
+- [License](#license)
+- [Disclaimer](#disclaimer)
+- [Contact](#contact)
 
-## 면책 · Disclaimer
+## What is here
 
-마인크래프트 공식 서비스가 아니며, Mojang·Microsoft의 승인을 받거나 관련된 서비스가 아니에요.
+| Folder | Contents | License |
+| --- | --- | --- |
+| [voice-api/](voice-api/) | Voice public API: per-version documentation, AI skill file, changelog and runnable examples. Current version: [v1](voice-api/v1/) | CC BY 4.0 (examples: MIT) |
+| [resourcepack/](resourcepack/) | Default resource pack files (coming soon) | MIT |
+| [shaders/](shaders/) | Default shader files (coming soon) | MIT |
+
+For the voice API, read in this order:
+
+1. [voice-api/v1/README.md](voice-api/v1/README.md) — overview, quick start, authentication flow, message reference, errors, limits and security notes.
+2. [voice-api/v1/SKILL.md](voice-api/v1/SKILL.md) — give this to an AI that writes your client code.
+3. [voice-api/v1/CHANGELOG.md](voice-api/v1/CHANGELOG.md) — what changed and when.
+
+## Versions and support
+
+- The current voice API version is **v1**, at `/voice/v1/ws`.
+- Until BlockBridge's official launch, v1 may be changed in place; every change is recorded in the changelog.
+- After the official launch, changes that do not break existing clients (such as new fields) are made within v1. Breaking changes ship as v2 at a new path, `/voice/v2/ws`.
+- When v2 ships, v1 stays available for a set period counted from the v2 release date. That period and its end date are announced in this repository together with v2. After it ends, v1 connections are closed with close code 4426 (unsupported version).
+
+## Reporting security issues
+
+Please report vulnerabilities privately, not in public issues. See [SECURITY.md](SECURITY.md).
+
+## License
+
+- Documentation (voice-api/ documents and this README): [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). You may share and adapt it, including commercially, with attribution to BlockBridge.
+- Code (example programs in voice-api/*/examples/, resource pack and shader default files): MIT. You may use it in your own mods and programs, open or closed source, keeping the copyright notice.
+- The full text is in [LICENSE](LICENSE).
+
+## Disclaimer
 
 NOT AN OFFICIAL MINECRAFT SERVICE. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
 
-## 문의 · Contact
+## Contact
 
-- 문의는 https://blockbrg.com 의 문의하기에서 남겨 주세요. 로그인하면 문의를 남기고 답변을 볼 수 있어요.
-- For questions, use 문의하기 (Inquiry) at https://blockbrg.com. Sign in to leave an inquiry and see the reply.
+For questions, use 문의하기 (Inquiry) at <https://blockbrg.com>. Sign in to leave an inquiry and see the reply.

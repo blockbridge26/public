@@ -1,12 +1,15 @@
 This repository uses two licenses, by folder.
 
-- voice-api/     : Creative Commons Attribution 4.0 International (CC BY 4.0)
-- resourcepack/  : MIT License (below)
-- shaders/       : MIT License (below)
-- README.md and LICENSE at the top level: CC BY 4.0
+- voice-api/            : Creative Commons Attribution 4.0 International (CC BY 4.0),
+                          except the example programs in voice-api/*/examples/
+- voice-api/*/examples/ : MIT License (below)
+- resourcepack/         : MIT License (below)
+- shaders/              : MIT License (below)
+- Documents at the top level (README.md, README.ko.md, SECURITY.md, SECURITY.ko.md)
+  and this LICENSE file: CC BY 4.0
 
 -------------------------------------------------------------------------------
-CC BY 4.0 (voice-api/ and documentation)
+CC BY 4.0 (voice-api/ documents and top-level documents)
 
 Copyright (c) 2026 BlockBridge
 
@@ -15,7 +18,7 @@ License. To view a copy of this license, visit
 https://creativecommons.org/licenses/by/4.0/legalcode
 
 -------------------------------------------------------------------------------
-MIT License (resourcepack/, shaders/)
+MIT License (voice-api/*/examples/, resourcepack/, shaders/)
 
 Copyright (c) 2026 BlockBridge
 

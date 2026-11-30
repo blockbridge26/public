@@ -1,0 +1,24 @@
+# Changelog — BlockBridge Voice API v1
+
+**English** · [한국어](CHANGELOG.ko.md)
+
+Notable changes to Voice API v1, newest first. Until the official launch, v1 may change in place (see [Versioning](README.md#versioning)).
+
+| Version | Released | Path |
+| --- | --- | --- |
+| v1 | 2026-11-29 | `/voice/v1/ws` |
+
+## 2026-11-30
+
+### Documentation
+
+- The documentation moved to this public repository: English documents (README.md, SKILL.md, CHANGELOG.md) alongside the Korean ones (*.ko.md).
+- Added a quick start with runnable Node.js and Python examples ([examples/](examples/)), sequence diagrams of the authentication flow, an example JSON for every message, and sections on errors, rate and size limits, and security.
+- No protocol change.
+
+## 2026-11-29
+
+### Added
+
+- Push-to-talk devices (`client:"ptt"`): pairing without a window (`pairreq`, `pairwait`, `paired`, `pttok`), key settings from the voice web page (`pttlink`, `pttreq`, `pttpair`, `pttpaired`, `pttset`, `pttunlink`, `pttcfg`) and key state forwarding (`ptt`).
+- v1 released at `/voice/v1/ws`: device key (ECDSA P-256) registration and challenge signing, game-address verification, Minecraft server selection and approval, text messages and audio frames as described in [README.md](README.md).

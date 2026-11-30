@@ -1,696 +1,1070 @@
 ---
 name: blockbridge-voice-api-v1
-description: 블록브릿지 음성 공개 API v1 로 마인크래프트(자바) 음성 모드·클라이언트를 만들 때 쓴다. 웹소켓 연결, ECDSA P-256 기기 열쇠 등록과 도전값 서명, 게임 주소 인증, 메시지·소리 조각 형식, 한도와 닫힘 코드를 다룬다.
+description: Use when building a Minecraft (Java Edition) voice mod or client for BlockBridge Voice API v1. Covers the WebSocket connection, ECDSA P-256 device key registration and challenge signing, game-address verification, message and audio frame formats, limits and close codes.
 ---
-# 블록브릿지 음성 API v1 (모드 만드는 사람용)
+# BlockBridge Voice API v1 (for building mods and clients)
 
-이 파일은 두 부분이에요. **안내**(사람이 쓴 글)와 **규격**(정의 파일에서 자동으로 만든 표). 둘이 다르면 규격이 맞아요.
-사람이 읽는 문서는 같은 폴더의 README.md 예요(https://github.com/blockbridge26/public/tree/main/voice-api/v1).
+This file has two parts: a **Guide** (written by hand) and a **Specification** (tables generated from the definition file). If they ever disagree, the Specification is right.
+The human-readable document is README.md in the same folder (<https://github.com/blockbridge26/public/tree/main/voice-api/v1>). Korean version of this file: SKILL.ko.md.
 
-## 안내 (사람이 쓴 글)
+## Guide (written by hand)
 
-### 용어
-- **블록브릿지 서버**: 인증·도전값·공개키 저장·소리 중계를 맡는 곳. 웹소켓이 붙는 상대.
-- **마인크래프트 서버**: 게임과 블록브릿지 플러그인이 도는 곳. 위치·권한·채널을 계산해 블록브릿지 서버에 알린다.
-- 그냥 '서버'라고 쓰지 말고 둘 중 하나로 부른다.
+### Terms
 
-### 만들 때 순서
-1. 처음 실행: ECDSA P-256 열쇠를 만들고 개인키를 운영체제 보안 저장소(Windows 자격 증명 관리자/DPAPI, macOS 키체인, Linux Secret Service)에 둔다.
-2. `wss://voice.blockbrg.com/voice/v1/ws` 에 **Origin 헤더 없이** 연결한다. Origin 을 보내면 403 이거나 `client` 불일치로 4400 이다.
-3. 첫 메시지 `auth`(5초 안): `{"t":"auth","v":1,"client":"mod","mod":"<모드 이름>","ver":"<모드 버전>","kid":"<있으면>","fresh":true}`
-4. `challenge` 의 `nonce` 로 `bb-voice-v1|<호스트>|<nonce>` 를 SHA-256 ECDSA 로 서명해 **P1363(64바이트)** base64url 로 `sign` 에 넣는다. 새 기기면 `pub`(SPKI DER base64url)도 넣는다.
-   - 호스트는 내가 접속한 주소에서 계산한다(소문자, 기본 포트가 아니면 `:포트`). 블록브릿지 서버가 준 값을 쓰지 않는다.
-   - Java: `Signature.getInstance("SHA256withECDSAinP1363Format")`. `SHA256withECDSA` 는 DER 이라 거절된다.
-5. 새 기기면 `keyok` → `vauth {nick}` → 사용자에게 받은 주소(`host`)로 마인크래프트 접속을 안내(두 번 접속: 첫 접속 뒤 `vseen`) → `verified` → `acct` → `servers`.
-6. 아는 기기면 바로 `acct`·`servers` 또는 `hello`.
-7. `servers` 에서 사용자가 고른 항목으로 `pick`. 처음 서버면 `claim` 을 사용자에게 보여 주고 사용자가 고른 대로 `allow`/`deny`(자동으로 허용하지 않는다).
-8. `hello` 뒤: 말할 때만 종류 1 이진 조각(323바이트)을 20ms 마다 보내고, 종류 2 조각(326바이트)은 말한 사람(`sid`)별로 그대로 재생한다. 음량·거리는 이미 반영돼 있다.
-9. 닫힘 코드에 따라 다시 연결할지 정한다(표의 '다시 연결' 칸). 4416·4417 이면 저장한 열쇠를 지우고 처음부터.
+- **BlockBridge server**: handles authentication, challenges, public key storage and audio relay. The WebSocket peer.
+- **Minecraft server**: runs the game and the BlockBridge plugin. It calculates position, permissions and channels and reports them to the BlockBridge server.
+- Always name which of the two you mean: "BlockBridge server" or "Minecraft server".
 
-### 지켜야 할 것
-- 개인키를 보내거나 로그에 남기지 않는다. 블록브릿지 서버는 공개키와 지문만 저장한다.
-- 같은 열쇠를 두 기기에서 쓰지 않는다(서로 다른 IP 동시 연결 = 4417, 등록 취소).
-- 한 계정은 한 마인크래프트 서버에 기기 2대까지(웹 + 모드 합쳐서).
-- 정의에 없는 필드를 보내지 않는다. 받은 메시지 중 모르는 종류는 무시한다.
-- 공용 PC 라면 `remember:false` 로 등록하고 열쇠를 저장하지 않는다.
-- 사용자에게 보이는 글은 정중한 해요체로 쓴다.
+### Do
 
-### 말하기 키 기기 (`client:"ptt"`)
-- 블록브릿지가 내주는 윈도우 프로그램(말하기 키 도우미)과 블록브릿지 PC 앱이 쓰는 종류다. 모드는 이 종류로 붙지 않는다.
-- 소리 없이 키 상태(`ptt`)만 보낸다. 같은 플레이어의 음성 웹 연결 전부에 `ptt` 로 전해진다.
-- 짝 맺기는 창 없이: 기기의 `pairreq`(1회용 rid + 같은 열쇠의 서명) → `pairwait` → 기기가 브라우저로 음성 웹 `?ptt=<rid>.<sig>` 를 연다 → 인증된 음성 웹의 `pttreq`·`pttpair`. 설정은 음성 웹의 `pttset`·`pttunlink`, 기기는 `pttcfg` 로 지금 설정을 알린다.
+- Create one ECDSA P-256 key per installation and keep the private key in the OS secure storage (Windows Credential Manager/DPAPI, macOS Keychain, Linux Secret Service).
+- Connect to `wss://voice.blockbrg.com/voice/v1/ws` **without an Origin header** and send `auth` as soon as the socket opens (within 5 s).
+- Compute the signed host from the URL you connected to: lowercase, `:port` only when it is not the default port.
+- Sign `bb-voice-v1|<host>|<nonce>` with SHA-256 ECDSA in **P1363 format (64 bytes)** and encode it as base64url without padding.
+- Show the verification address (`vauth.host`) to the user, and show `claim` to the user and answer with what the user chose.
+- Send audio frames only while talking; play received frames per speaker (`sid`) as they are.
+- Decide reconnects by close code (Reconnect column), with backoff. On 4416 or 4417, delete the stored key and start over.
+- Ignore unknown message types and unknown fields in received messages.
+- Do networking and signing off the game thread.
+- Write user-facing text politely (in Korean, use the polite 해요체 style).
 
-### 버전
-- 지금은 정식 시작 전이라 v1 이 제자리에서 바뀔 수 있다. 정식 시작 뒤 깨지는 변경은 `/voice/v2/ws` 로 나오고, v1 은 v2 가 나온 날부터 정해진 기간 동안 유지된다(기간과 끝나는 날은 v2 를 낼 때 이 저장소에 알린다).
+### Don't
 
-## 규격 (voice-protocol-v1.json 에서 자동 생성 — 손으로 고치지 않는다)
+- Don't send Origin from a mod (HTTP 403, or 4400 because `client` does not match).
+- Don't use a DER signature (`SHA256withECDSA` in Java, default output of most libraries): it fails the `sig` pattern and closes with 4400.
+- Don't use a host received from the BlockBridge server or anywhere else in the signed text.
+- Don't send fields that are not in the definition, and don't send `mod` with `client:"web"` or omit it with `client:"mod"`.
+- Don't send or log the private key; don't reuse one key on two machines or in two programs (4417 unregisters it).
+- Don't auto-allow `claim`; don't connect to Minecraft servers the user did not choose.
+- Don't apply your own distance or volume processing to received frames; it is already applied.
+- Don't connect as `client:"ptt"`; that kind is only for BlockBridge's push-to-talk helper and PC app.
 
-### 연결
+### Build checklist
 
-- 주소: `wss://voice.blockbrg.com/voice/v1/ws` (프로토콜 `blockbridge-voice` 버전 1)
+1. Key: P-256 generated once, private key in OS secure storage; `pub` = SPKI DER base64url; `kid` = base64url(SHA-256(SPKI DER)).
+2. Connect to `wss://voice.blockbrg.com/voice/v1/ws` without Origin.
+3. First message within 5 s: `{"t":"auth","v":1,"client":"mod","mod":"<mod name>","ver":"<mod version>","kid":"<if stored>","fresh":true}`.
+4. On `challenge`: sign `bb-voice-v1|<host>|<nonce>` (P1363, base64url) and send `sign`; for a new device also send `pub`.
+5. New device: `keyok` → send `vauth {nick}` → show `host` to the user (two joins: `vseen` after the first) → `verified` → `acct` → `servers`. Store the key (`remember:true`) after `verified`.
+6. Known device: `acct` and `servers`, or `hello` directly.
+7. `pick` the entry the user chose from `servers`; for a first-time Minecraft server show `claim` and send `allow`/`deny` per the user's choice.
+8. After `hello`: send binary type 1 frames (323 bytes) every 20 ms only while talking; play binary type 2 frames (326 bytes) per `sid`.
+9. Handle close codes per the table; back off before reconnecting.
 
-### 서명
+### Minimal example (Node.js 22+, tested)
 
-| 항목 | 값 |
-|---|---|
-| 곡선 | P-256 (secp256r1, prime256v1) |
-| 해시 | SHA-256 |
-| 서명 형식 | P1363 — r‖s 그대로 64바이트(DER 아님) |
-| 서명할 글 | `bb-voice-v1\|{host}\|{nonce}` |
-| 호스트 | 클라이언트가 접속한 웹소켓 주소의 호스트(소문자, 기본 포트가 아니면 :포트까지). 블록브릿지 서버가 알려 주는 값을 쓰지 않는다 |
-| 공개키 | SPKI(DER) 를 base64url(채움 문자 없음)로 |
-| 기기 열쇠 지문(kid) | base64url(SHA-256(SPKI DER)), 43자 |
-| 짝 요청 서명할 글 | `bb-voice-v1-pair\|{host}\|{rid}` — 말하기 키 기기의 짝 요청(pairreq)에 넣는 서명. 같은 기기 열쇠·같은 형식(P1363). host 는 도전값 서명과 같고 rid 는 기기가 만든 요청 id |
+The same file is at `examples/quickstart.mjs`; a Python version is at `examples/quickstart.py`. It registers a temporary key (`remember:false`), runs game-address verification and prints the Minecraft server list.
 
-### 클라이언트 종류
+```js
+// BlockBridge Voice API v1 — quick start for Node.js 22+ (no dependencies).
+// Creates a temporary device key, verifies a Minecraft (Java Edition) account through a
+// game address, prints the Minecraft servers that account is on, then exits.
+//   node quickstart.mjs <MinecraftName>
+//   BB_VOICE_URL overrides the endpoint (default: the public BlockBridge voice endpoint).
+import { generateKeyPairSync, sign } from 'node:crypto'
+
+const url = process.env.BB_VOICE_URL || 'wss://voice.blockbrg.com/voice/v1/ws'
+const nick = process.argv[2] || ''
+if (!/^[A-Za-z0-9_]{3,16}$/.test(nick)) {
+  console.error('usage: node quickstart.mjs <MinecraftName>')
+  process.exit(2)
+}
+
+// Device key: ECDSA P-256. This example keeps it in memory only and registers it
+// with remember:false, so nothing is stored on either side. A real client stores it.
+const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' })
+const pub = publicKey.export({ type: 'spki', format: 'der' }).toString('base64url')
+
+// The signed host comes from the URL we connect to, never from the BlockBridge server.
+// URL.host is lowercase and includes the port only when it is not the default one.
+const host = new URL(url).host
+const ws = new WebSocket(url) // Node's WebSocket sends no Origin header, which a mod must not send
+const send = (msg) => ws.send(JSON.stringify(msg))
+let isDone = false
+
+ws.onopen = () => send({ t: 'auth', v: 1, client: 'mod', mod: 'QuickStart', ver: '1.0.0', fresh: true })
+
+ws.onmessage = (event) => {
+  if (typeof event.data !== 'string') return // binary audio frames are not used here
+  console.log('<- ' + event.data)
+  const msg = JSON.parse(event.data)
+  switch (msg.t) {
+    case 'challenge': {
+      const text = 'bb-voice-v1|' + host + '|' + msg.nonce
+      const sig = sign('sha256', Buffer.from(text), { key: privateKey, dsaEncoding: 'ieee-p1363' }) // 64 bytes, not DER
+      send({ t: 'sign', sig: sig.toString('base64url'), pub, remember: false })
+      break
+    }
+    case 'keyok':
+      send({ t: 'vauth', nick })
+      break
+    case 'vauth':
+      console.log('Join this address in Minecraft (Java Edition): ' + msg.host + ' (expires in ' + msg.ttl + ' s)')
+      break
+    case 'vseen':
+      console.log('First join received. Join the same address once more.')
+      break
+    case 'servers':
+      console.log('Minecraft servers: ' + (msg.s.map((s) => s.n).join(', ') || '(none)'))
+      isDone = true
+      ws.close(1000)
+      break
+    case 'nickbad':
+    case 'vauthoff':
+      ws.close(1000)
+      break
+  }
+}
+
+ws.onclose = (event) => {
+  if (!isDone) console.error('closed: ' + event.code + ' ' + event.reason)
+  process.exit(isDone ? 0 : 1)
+}
+```
+
+### Common mistakes
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| HTTP 403 on connect | An Origin header was sent | Send no Origin from a mod |
+| 4400 right after `auth` | `mod` missing with `client:"mod"`, `ver`/`mod` not matching the pattern, unknown field, or Origin present with `client:"mod"` | Follow the `auth` table exactly |
+| 4400 right after `sign` | DER signature, standard base64 or padding, or unknown field | P1363 64 bytes, base64url without `=` |
+| 4408 after `sign` | Wrong host (from the BlockBridge server, uppercase, default port included, port missing), challenge expired, `kid` not matching `pub`, or a different `pub` for a known `kid` | Compute the host from your URL; sign within `nonceTtlMs`; for an unknown key, delete it and register again |
+| 4401 | `auth` not sent within 5 s (for example, waiting for a greeting first) | Send `auth` as soon as the socket opens |
+| 4426 | `v` is not a supported version | Send `"v":1` on `/voice/v1/ws` |
+| 4417 | The same key used from two networks at once (copied settings, two instances) | One key per installation; delete it and register again |
+| 4419 | A third device for the same account and Minecraft server | Disconnect another device first |
+| A message gets no reply | Over `textMaxBytes`, unknown field or value, wrong phase, or over a rate limit | Check the phase and the tables; respect the limits |
+| Garbled audio | Wrong frame layout | Big-endian `seq`; 320 bytes of μ-law, 16 kHz mono, 20 ms |
+
+### Push-to-talk devices (`client:"ptt"`)
+
+- Used by the Windows program BlockBridge ships (push-to-talk helper) and the BlockBridge PC app. Mods do not connect as this kind.
+- It sends only the key state (`ptt`), no audio. It is forwarded as `ptt` to all voice web connections of the same player.
+- Pairing has no window: the device's `pairreq` (single-use rid + signature with the same key) → `pairwait` → the device opens the voice web page `?ptt=<rid>.<sig>` in a browser → `pttreq` and `pttpair` from the authenticated voice web page. Settings come from the voice web page's `pttset` and `pttunlink`; the device reports its current settings with `pttcfg`.
+
+### Versioning
+
+- Until the official launch, v1 may change in place. After the official launch, breaking changes ship at `/voice/v2/ws`, and v1 stays available for a set period counted from the v2 release date (the period and end date are announced in this repository with v2). Changes are listed in CHANGELOG.md.
+
+## Specification (generated from voice-protocol-v1.json — do not edit by hand)
+
+### Connection
+
+- Endpoint: `wss://voice.blockbrg.com/voice/v1/ws` (protocol `blockbridge-voice`, version 1)
+
+### Signature
+
+| Item | Value |
+| --- | --- |
+| Curve | P-256 (secp256r1, prime256v1) |
+| Hash | SHA-256 |
+| Signature format | P1363 — raw r‖s, 64 bytes (not DER) |
+| Signed text | `bb-voice-v1\|{host}\|{nonce}` |
+| Host | Host of the WebSocket URL the client actually connected to (lowercase; append :port only when it is not the default port). Never use a value sent by the BlockBridge server |
+| Public key | SPKI (DER), base64url without padding |
+| Device key fingerprint (kid) | base64url(SHA-256(SPKI DER)), 43 chars |
+| Pair request signed text | `bb-voice-v1-pair\|{host}\|{rid}` — Signature carried in a push-to-talk device pair request (pairreq). Same device key, same format (P1363). host is the same as for the challenge signature; rid is the request id created by the device |
+
+### Client kinds
 
 - client: `web` · `mod` · `ptt`
-- 모드 이름 모양: `^[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}$` (최대 32자)
-- ver 모양: `^[0-9A-Za-z.+_-]{1,24}$`
-
-### 단계
-
-| 단계 | 뜻 |
-|---|---|
-| `auth` | 연결 직후 — 첫 메시지 auth 만 받는다 |
-| `sign` | 도전값을 받은 뒤 — sign 만 받는다 |
-| `unverified` | 새 기기 열쇠를 받았고 아직 게임 주소 인증 전 |
-| `idle` | 인증됨 — 마인크래프트 서버 목록 화면 |
-| `claim` | 처음 보는 마인크래프트 서버의 허용 확인 중 |
-| `live` | 마인크래프트 서버 음성에 연결됨 |
-| `pair` | 말하기 키 기기: 새 열쇠를 받았고 음성 웹에서 짝 요청을 확인하기 전 |
-| `ptt` | 말하기 키 기기: 짝 맺은 플레이어에 연결됨(소리는 보내지도 받지도 않는다) |
-
-### 메시지 (JSON 글 메시지, 모든 메시지에 `t` 가 있다. 정의에 없는 필드를 보내면 버려지거나 연결이 닫힌다)
-
-| 종류 | 방향 | 단계 | 설명 |
-|---|---|---|---|
-| `auth` | 클라이언트 → 블록브릿지 서버 | `auth` | 연결 뒤 5초 안에 보내는 첫 메시지. 클라이언트 종류·버전과 (있으면) 기기 열쇠 지문을 알린다. |
-| `challenge` | 블록브릿지 서버 → 클라이언트 | `sign` | 연결마다 새로 만드는 1회용 도전값. 클라이언트는 'bb-voice-v1\|'+호스트+'\|'+nonce 를 개인키로 서명해 sign 으로 보낸다. |
-| `sign` | 클라이언트 → 블록브릿지 서버 | `sign` | 도전값 서명. 알려진 기기면 등록된 공개키로, 새 기기면 함께 보낸 공개키로 검증한다(그 공개키를 가진 것도 이걸로 증명된다). |
-| `keyok` | 블록브릿지 서버 → 클라이언트 | `unverified` | 새 기기 열쇠를 받았다. 이제 vauth 로 게임 닉네임을 알려 인증 주소를 받는다. |
-| `vauth` | 클라이언트 → 블록브릿지 서버 | `unverified` | 게임 닉네임을 알리고 일회용 인증 주소를 받는다(다시 보내면 앞 코드는 무효, 연결당 10번까지). |
-| `nickbad` | 블록브릿지 서버 → 클라이언트 | `unverified` | 닉네임 형식이 틀렸다. |
-| `vauthoff` | 블록브릿지 서버 → 클라이언트 | `unverified` | 지금은 게임 주소 인증을 쓸 수 없다(잠시 뒤 다시). |
-| `vauth` | 블록브릿지 서버 → 클라이언트 | `unverified` | 인증 주소. 사용자가 이 주소(host)로 마인크래프트에 접속하면 블록브릿지 서버가 모장 정품 확인(hasJoined)으로 계정을 확인한다. 만료되면 4412 로 닫힌다. |
-| `vseen` | 블록브릿지 서버 → 클라이언트 | `unverified` | 첫 접속을 받았다: 같은 주소로 한 번 더 접속하면 확인이 끝난다(사기 방지 두 번 접속). |
-| `verified` | 블록브릿지 서버 → 클라이언트 | `unverified` | 정품 확인 끝. 이 기기 열쇠가 그 계정(UUID)에 등록됐다(remember:false 면 이 연결 동안만). |
-| `acct` | 블록브릿지 서버 → 클라이언트 | `idle` | 인증된 계정. 이어서 servers 가 온다. |
-| `servers` | 블록브릿지 서버 → 클라이언트 | `idle` `claim` | 이 계정이 지금 접속해 있다고 플러그인이 알린 마인크래프트 서버 목록. 바뀔 때와 5초마다 온다. |
-| `pick` | 클라이언트 → 블록브릿지 서버 | `idle` | 서버를 고른다. 허용한 적 있으면 바로 hello, 처음이면 claim. |
-| `claim` | 블록브릿지 서버 → 클라이언트 | `claim` | 처음 보는 서버: 서버·플레이어 이름을 보여 주고 사용자에게 허용/거절을 받는다(마이크를 넘겨도 되는지). |
-| `allow` | 클라이언트 → 블록브릿지 서버 | `claim` | 허용. 이 기기가 그 서버를 기억하고 바로 연결한다. |
-| `deny` | 클라이언트 → 블록브릿지 서버 | `claim` | 거절. 목록으로 돌아간다. |
-| `approved` | 블록브릿지 서버 → 클라이언트 | `claim` | 허용을 받았다. 곧 hello 가 온다. |
-| `denied` | 블록브릿지 서버 → 클라이언트 | `idle` `claim` | 거절됐거나 시간이 지났다(또는 같은 사람의 다른 기기가 그 서버를 확인 중). 목록으로 돌아간다. |
-| `hello` | 블록브릿지 서버 → 클라이언트 | `idle` `claim` `live` | 서버 음성에 연결됐다. |
-| `me` | 블록브릿지 서버 → 클라이언트 | `live` | 내 상태(바뀔 때만). |
-| `who` | 블록브릿지 서버 → 클라이언트 | `live` | 같은 서버 음성에 붙은 사람(들어올 때마다). |
-| `gone` | 블록브릿지 서버 → 클라이언트 | `live` | 그 연결이 나갔다. |
-| `talk` | 블록브릿지 서버 → 클라이언트 | `live` | 지금 말하는 사람 중 내가 실제로 듣는 사람만(바뀔 때만). |
-| `pvs` | 블록브릿지 서버 → 클라이언트 | `live` | 사람별 음량(내가 정한 값, 바뀔 때만). |
-| `pv` | 클라이언트 → 블록브릿지 서버 | `live` | 사람별 음량 바꾸기(플러그인에 전해져 게임 설정과 같은 값이 된다). 단계: 0·20·40·60·80·100·125·150·200 에 맞춘다. |
-| `role` | 클라이언트 → 블록브릿지 서버 | `live` | 이 기기의 역할. 같은 사람의 두 기기는 역할이 겹치지 않는다(나중에 정한 기기가 이긴다). |
-| `role` | 블록브릿지 서버 → 클라이언트 | `live` | 다른 기기가 역할을 가져가서 이 기기의 역할이 바뀌었다. |
-| `leave` | 클라이언트 → 블록브릿지 서버 | `live` | 서버 음성에서 나와 목록으로(4418 로 닫힌다, 인증은 그대로). 다시 붙을 때 fresh:true. |
-| `unlink` | 클라이언트 → 블록브릿지 서버 | `idle` `claim` `live` `ptt` | 이 기기 등록 취소(4416 으로 닫힌다). 클라이언트도 개인키를 지운다. 말하기 키 기기가 스스로 짝을 풀 때도 이것이다. |
-| `pttlink` | 블록브릿지 서버 → 클라이언트 | `live` | 음성 웹: 이 플레이어의 말하기 키 기기 상태와 설정. 마인크래프트 서버 음성에 붙을 때와 바뀔 때 온다. |
-| `pttreq` | 클라이언트 → 블록브릿지 서버 | `idle` `live` | 음성 웹만(인증된 뒤): 주소의 ?ptt= 로 받은 짝 요청이 살아 있는지 묻는다. 처음 물은 플레이어에게 묶인다(다른 플레이어는 확인할 수 없다). 연결당 pttReqPerConn 번까지. |
-| `pttreq` | 블록브릿지 서버 → 클라이언트 | `idle` `live` | 짝 요청 확인 결과. ok:false 면 없음·만료·이미 쓰임·다른 플레이어·다른 인터넷 연결을 가르지 않는다. |
-| `pttpair` | 클라이언트 → 블록브릿지 서버 | `idle` `live` | 음성 웹만: 짝 요청에 답한다. allow:true 면 그 기기 공개키를 이 연결의 검증된 플레이어에 등록하고, false 면 요청을 지운다(기기 연결은 4416). |
-| `pttpaired` | 블록브릿지 서버 → 클라이언트 | `idle` `live` | pttpair 결과. |
-| `pttset` | 클라이언트 → 블록브릿지 서버 | `live` | 음성 웹만: 이 플레이어의 말하기 키 기기 설정을 바꾼다. 기기가 연결돼 있을 때만 전해지고, 기기가 적용한 값은 pttlink 로 돌아온다. |
-| `pttunlink` | 클라이언트 → 블록브릿지 서버 | `live` | 음성 웹만: 이 플레이어의 말하기 키 기기 짝을 푼다(기기가 연결돼 있으면 4416 으로 끊긴다). 연결돼 있지 않아도 등록은 지워진다. |
-| `ptt` | 블록브릿지 서버 → 클라이언트 | `live` | 음성 웹: 짝 맺은 도우미의 말하기 키 상태를 그대로 전한다. 도우미가 끊기거나 pttStaleMs 동안 소식이 없으면 on:false 가 온다. |
-| `pairneed` | 블록브릿지 서버 → 클라이언트 | `pair` | 말하기 키 기기: 새 열쇠를 확인했다. 기기가 만든 1회용 요청 id 와 그 서명을 pairreq 로 보낸다(게임 주소 인증은 하지 않는다). |
-| `pairreq` | 클라이언트 → 블록브릿지 서버 | `pair` | 말하기 키 기기: 짝 요청. rid 는 기기가 만든 무작위 16바이트(base64url 22자), sig 는 pairPayload 서명. 연결 하나에 한 번. 받으면 pairwait 가 온다. |
-| `pairwait` | 블록브릿지 서버 → 클라이언트 | `pair` | 짝 요청을 받았다. 기기는 이 PC 의 기본 브라우저로 음성 웹 주소에 ?ptt=<rid>.<sig> 를 붙여 연다. 플레이어가 음성 웹에서 확인하면 paired, 거절하면 4416, 수명이 지나면 4412 로 닫힌다. |
-| `paired` | 블록브릿지 서버 → 클라이언트 | `pair` | 짝을 맺었다. 이 열쇠가 그 플레이어의 말하기 키 기기로 등록됐다(한 사람에 pttPerPlayer 개: 앞 기기는 등록 취소). 이어서 pttok 이 온다. |
-| `pttok` | 블록브릿지 서버 → 클라이언트 | `ptt` | 말하기 키 도우미로 연결됐다. 그 플레이어의 음성 웹 연결 상태가 바뀔 때마다 다시 온다. |
-| `pttcfg` | 클라이언트 → 블록브릿지 서버 | `ptt` | 말하기 키 기기: 지금 설정을 알린다. pttok 을 받은 뒤 한 번, 설정이 바뀔 때마다. 블록브릿지 서버는 저장하지 않고 음성 웹에 pttlink 로 전한다. |
-| `pttset` | 블록브릿지 서버 → 클라이언트 | `ptt` | 말하기 키 기기: 음성 웹에서 바꾼 설정. 기기는 쓸 수 있는 값만 적용하고 pttcfg 로 지금 설정을 다시 알린다. |
-| `ptt` | 클라이언트 → 블록브릿지 서버 | `ptt` | 말하기 키 상태. 누르면 on:true, 떼면 on:false. 누르고 있는 동안 pttRefreshMs 마다 on:true 를 다시 보낸다. 블록브릿지 서버는 같은 플레이어의 음성 웹 연결에 그대로 전한다. 이 연결은 소리 조각을 보낼 수도 받을 수도 없다. |
+- Mod name pattern: `^[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}$` (max 32 chars)
+- ver pattern: `^[0-9A-Za-z.+_-]{1,24}$`
+
+### Phases
+
+| Phase | Meaning |
+| --- | --- |
+| `auth` | Right after connecting — only the first message, auth, is accepted |
+| `sign` | After the challenge — only sign is accepted |
+| `unverified` | A new device key was accepted; game-address verification is not done yet |
+| `idle` | Authenticated — Minecraft server list |
+| `claim` | Waiting for the user to approve a Minecraft server seen for the first time |
+| `live` | Connected to a Minecraft server's voice |
+| `pair` | Push-to-talk device: new key accepted; the pair request has not been confirmed in the voice web page yet |
+| `ptt` | Push-to-talk device: connected to the paired player (sends and receives no audio) |
+
+### Messages (JSON text messages; every message has `t`. Unknown types, fields and values are dropped; an invalid first message, auth or sign, closes the connection)
+
+| Type | Direction | Phases | Description |
+| --- | --- | --- | --- |
+| `auth` | Client → BlockBridge server | `auth` | First message, sent within 5 seconds of connecting. Announces the client kind and version and, if any, the device key fingerprint. |
+| `challenge` | BlockBridge server → client | `sign` | Single-use challenge, new for every connection. The client signs 'bb-voice-v1\|'+host+'\|'+nonce with its private key and sends it as sign. |
+| `sign` | Client → BlockBridge server | `sign` | Challenge signature. A known device is verified with its registered public key; a new device with the public key sent here (which also proves possession of that key). |
+| `keyok` | BlockBridge server → client | `unverified` | The new device key was accepted. Next, send the game nickname with vauth to get a verification address. |
+| `vauth` | Client → BlockBridge server | `unverified` | Sends the game nickname and receives a one-time verification address (sending again invalidates the previous code; up to 10 times per connection). |
+| `nickbad` | BlockBridge server → client | `unverified` | The nickname format is wrong. |
+| `vauthoff` | BlockBridge server → client | `unverified` | Game-address verification is unavailable right now (try again later). |
+| `vauth` | BlockBridge server → client | `unverified` | Verification address. When the user joins this address (host) in Minecraft, the BlockBridge server checks the account with Mojang's session check (hasJoined). Closes with 4412 when it expires. |
+| `vseen` | BlockBridge server → client | `unverified` | First join received: joining the same address once more completes the check (two joins, to prevent fraud). |
+| `verified` | BlockBridge server → client | `unverified` | Account check complete. This device key is now registered to that account (UUID) (only for this connection if remember:false). |
+| `acct` | BlockBridge server → client | `idle` | Authenticated account. servers follows. |
+| `servers` | BlockBridge server → client | `idle` `claim` | Minecraft servers the plugin reports this account is currently on. Sent when it changes and every 5 seconds. |
+| `pick` | Client → BlockBridge server | `idle` | Choose a server. hello follows directly if it was approved before; claim if it is the first time. |
+| `claim` | BlockBridge server → client | `claim` | Server seen for the first time: show the server and player names and ask the user to allow or deny (whether the microphone may be handed to it). |
+| `allow` | Client → BlockBridge server | `claim` | Allow. This device remembers the server and connects right away. |
+| `deny` | Client → BlockBridge server | `claim` | Deny. Back to the list. |
+| `approved` | BlockBridge server → client | `claim` | Approval received. hello follows shortly. |
+| `denied` | BlockBridge server → client | `idle` `claim` | Denied or timed out (or another device of the same person is confirming that server). Back to the list. |
+| `hello` | BlockBridge server → client | `idle` `claim` `live` | Connected to the server's voice. |
+| `me` | BlockBridge server → client | `live` | My state (only when it changes). |
+| `who` | BlockBridge server → client | `live` | A person connected to the same server voice (each time someone joins). |
+| `gone` | BlockBridge server → client | `live` | That connection left. |
+| `talk` | BlockBridge server → client | `live` | People currently talking whom I actually hear (only when it changes). |
+| `pvs` | BlockBridge server → client | `live` | Per-person volume (values I set; only when it changes). |
+| `pv` | Client → BlockBridge server | `live` | Change a per-person volume (passed to the plugin so it matches the in-game setting). Snapped to the steps 0, 20, 40, 60, 80, 100, 125, 150, 200. |
+| `role` | Client → BlockBridge server | `live` | Role of this device. Two devices of the same person never share a role (the device that sets it last wins). |
+| `role` | BlockBridge server → client | `live` | Another device took a role, so this device's role changed. |
+| `leave` | Client → BlockBridge server | `live` | Leave the server voice and go back to the list (closes with 4418; authentication is kept). Reconnect with fresh:true. |
+| `unlink` | Client → BlockBridge server | `idle` `claim` `live` `ptt` | Unregister this device (closes with 4416). The client deletes its private key too. A push-to-talk device also uses this to remove its own pairing. |
+| `pttlink` | BlockBridge server → client | `live` | Voice web page: state and settings of this player's push-to-talk device. Sent on joining a Minecraft server's voice and whenever it changes. |
+| `pttreq` | Client → BlockBridge server | `idle` `live` | Voice web page only (after authentication): asks whether the pair request received via ?ptt= in the URL is still valid. Bound to the first player who asks (other players cannot check it). Up to pttReqPerConn times per connection. |
+| `pttreq` | BlockBridge server → client | `idle` `live` | Result of the pair request check. ok:false does not distinguish missing, expired, already used, another player, or a different internet connection. |
+| `pttpair` | Client → BlockBridge server | `idle` `live` | Voice web page only: answers a pair request. allow:true registers that device's public key to the verified player of this connection; false deletes the request (the device connection gets 4416). |
+| `pttpaired` | BlockBridge server → client | `idle` `live` | Result of pttpair. |
+| `pttset` | Client → BlockBridge server | `live` | Voice web page only: changes this player's push-to-talk device settings. Delivered only while the device is connected; the values the device applied come back as pttlink. |
+| `pttunlink` | Client → BlockBridge server | `live` | Voice web page only: removes this player's push-to-talk pairing (a connected device is disconnected with 4416). The registration is deleted even if the device is not connected. |
+| `ptt` | BlockBridge server → client | `live` | Voice web page: forwards the key state of the paired helper as is. If the helper disconnects or nothing arrives for pttStaleMs, on:false is sent. |
+| `pairneed` | BlockBridge server → client | `pair` | Push-to-talk device: the new key was accepted. Send a single-use request id created by the device and its signature in pairreq (no game-address verification). |
+| `pairreq` | Client → BlockBridge server | `pair` | Push-to-talk device: pair request. rid is 16 random bytes created by the device (base64url, 22 chars); sig is the pairPayload signature. Once per connection. pairwait follows. |
+| `pairwait` | BlockBridge server → client | `pair` | Pair request received. The device opens the voice web address with ?ptt=\<rid>.\<sig> in this PC's default browser. When the player confirms in the voice web page, paired arrives; rejection closes the connection with 4416 and expiry with 4412. |
+| `paired` | BlockBridge server → client | `pair` | Paired. This key is now registered as the player's push-to-talk device (pttPerPlayer per person: the previous device is unregistered). pttok follows. |
+| `pttok` | BlockBridge server → client | `ptt` | Connected as a push-to-talk helper. Sent again whenever the player's voice web connection state changes. |
+| `pttcfg` | Client → BlockBridge server | `ptt` | Push-to-talk device: reports its current settings. Once after receiving pttok and whenever a setting changes. The BlockBridge server does not store it and forwards it to the voice web page as pttlink. |
+| `pttset` | BlockBridge server → client | `ptt` | Push-to-talk device: settings changed in the voice web page. The device applies only allowed values and reports its current settings again with pttcfg. |
+| `ptt` | Client → BlockBridge server | `ptt` | Push-to-talk key state. on:true when pressed, on:false when released. While held, re-send on:true every pttRefreshMs. The BlockBridge server forwards it to the same player's voice web connections. This connection can neither send nor receive audio frames. |
+
+#### `auth` — Client → BlockBridge server
+
+Phases: `auth`
+
+First message, sent within 5 seconds of connecting. Announces the client kind and version and, if any, the device key fingerprint.
 
-#### `auth` — 클라이언트 → 블록브릿지 서버
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `v` | integer (`int`) | Required | 1–99 | Protocol version (currently 1). An unsupported version closes with 4426 |
+| `client` | enum (`enum`) | Required | `web` · `mod` · `ptt` | web = voice web page (browser, has Origin) · mod = mod (no Origin) · ptt = push-to-talk device (push-to-talk helper or PC app, no Origin, sends only the key state, no audio). Must match the connection's Origin |
+| `mod` | string (`string`) | Optional | max 32 chars / pattern `^[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}$` | Mod name (required when client is mod; not sent for web). Shown in game chat and in the device list |
+| `ver` | string (`string`) | Required | max 24 chars / pattern `^[0-9A-Za-z.+_-]{1,24}$` | The client's own version (e.g. 1.0.3) |
+| `kid` | string (`string`) | Optional | max 43 chars / pattern `^[A-Za-z0-9_-]{43}$` | Fingerprint of the stored device key. Omit for a new device |
+| `fresh` | boolean (`bool`) | Optional | — | true = the screen or game was newly opened (start from the server list). false/absent = the same screen coming back right after a disconnect (straight back to the same server) |
 
-단계: `auth`
+Example:
 
-연결 뒤 5초 안에 보내는 첫 메시지. 클라이언트 종류·버전과 (있으면) 기기 열쇠 지문을 알린다.
+```json
+{"t":"auth","v":1,"client":"mod","mod":"MyVoice","ver":"1.0.0","kid":"yKTV9mJKezxnQTwJIFRAucbV3A4Qr0UzXHKXsGUlXwE","fresh":true}
+```
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `v` | 정수 (int) | 필수 | 1~99 | 프로토콜 버전(지금은 1). 지원하지 않는 버전이면 4426 으로 닫힌다 |
-| `client` | 값 중 하나 (enum) | 필수 | web · mod · ptt | web = 음성 웹(브라우저, Origin 있음) · mod = 모드(Origin 없음) · ptt = 말하기 키 기기(말하기 키 도우미·PC 앱, Origin 없음, 소리 없이 말하기 키 상태만). 연결의 Origin 과 맞아야 한다 |
-| `mod` | 글 (string) | 선택 | 최대 32자 / 모양 ^[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}$ | 모드 이름(client 가 mod 일 때 필수, web 이면 보내지 않는다). 게임 채팅·기기 목록에 보인다 |
-| `ver` | 글 (string) | 필수 | 최대 24자 / 모양 ^[0-9A-Za-z.+_-]{1,24}$ | 클라이언트 자체 버전(예: 1.0.3) |
-| `kid` | 글 (string) | 선택 | 최대 43자 / 모양 ^[A-Za-z0-9_-]{43}$ | 저장해 둔 기기 열쇠의 지문. 없으면 새 기기 |
-| `fresh` | 참/거짓 (bool) | 선택 |  | true = 화면·게임을 새로 열었다(서버 목록부터). false/없음 = 끊겼다 바로 돌아온 같은 화면(같은 서버로 바로) |
+#### `challenge` — BlockBridge server → client
 
-#### `challenge` — 블록브릿지 서버 → 클라이언트
+Phases: `sign`
 
-단계: `sign`
+Single-use challenge, new for every connection. The client signs 'bb-voice-v1|'+host+'|'+nonce with its private key and sends it as sign.
 
-연결마다 새로 만드는 1회용 도전값. 클라이언트는 'bb-voice-v1|'+호스트+'|'+nonce 를 개인키로 서명해 sign 으로 보낸다.
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `nonce` | string (`string`) | Required | max 43 chars | Random 32 bytes (base64url) |
+| `ttl` | integer (`int`) | Required | 1–600 | Remaining lifetime (seconds) |
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `nonce` | 글 (string) | 필수 | 최대 43자 | 무작위 32바이트(base64url) |
-| `ttl` | 정수 (int) | 필수 | 1~600 | 남은 수명(초) |
+Example:
 
-#### `sign` — 클라이언트 → 블록브릿지 서버
+```json
+{"t":"challenge","nonce":"O1X9sUKHiPBL0UuwNnmaQTymJr_IcBFwFw83_QLh_mM","ttl":30}
+```
 
-단계: `sign`
+#### `sign` — Client → BlockBridge server
 
-도전값 서명. 알려진 기기면 등록된 공개키로, 새 기기면 함께 보낸 공개키로 검증한다(그 공개키를 가진 것도 이걸로 증명된다).
+Phases: `sign`
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `sig` | 글 (string) | 필수 | 최대 86자 / 모양 ^[A-Za-z0-9_-]{86}$ | ECDSA P-256 / SHA-256 서명, P1363 형식(r‖s 64바이트) base64url |
-| `pub` | 글 (string) | 선택 | 최대 200자 / 모양 ^[A-Za-z0-9_-]{60,200}$ | 공개키 SPKI(DER) base64url. 새 기기(kid 없음·모르는 kid)면 필수. 알려진 kid 와 다른 공개키를 보내면 실패 |
-| `remember` | 참/거짓 (bool) | 선택 |  | false = 공용 PC: 블록브릿지 서버가 이 기기를 저장하지 않는다(연결이 끝나면 잊는다). 새 기기일 때만 뜻이 있다. 말하기 키 도우미는 이 값과 상관없이 저장한다 |
+Challenge signature. A known device is verified with its registered public key; a new device with the public key sent here (which also proves possession of that key).
 
-#### `keyok` — 블록브릿지 서버 → 클라이언트
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `sig` | string (`string`) | Required | max 86 chars / pattern `^[A-Za-z0-9_-]{86}$` | ECDSA P-256 / SHA-256 signature in P1363 format (r‖s, 64 bytes), base64url |
+| `pub` | string (`string`) | Optional | max 200 chars / pattern `^[A-Za-z0-9_-]{60,200}$` | Public key SPKI (DER) base64url. Required for a new device (no kid or unknown kid). Sending a different public key for a known kid fails |
+| `remember` | boolean (`bool`) | Optional | — | false = shared PC: the BlockBridge server does not store this device (forgotten when the connection ends). Meaningful only for a new device. The push-to-talk helper is always stored regardless of this value |
 
-단계: `unverified`
+Example:
 
-새 기기 열쇠를 받았다. 이제 vauth 로 게임 닉네임을 알려 인증 주소를 받는다.
+```json
+{"t":"sign","sig":"zxRAa0FLywkxYNmsEp5hXHb12YnE-60_hF6_1Mo_EKWOobMWtiLNstZZx3a3m_1Me42UAPKJZm2nMMCJgv3Lvg","pub":"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEKdBr3hWqgMtM4syrc4Z1GgwBcOpMrkObUsdmHvVYs4aou3csqGaQELKMULgNgoDTibqHz4cmagVogzz27lc_Vw","remember":true}
+```
 
-필드 없음 (`{"t":"keyok"}`)
+#### `keyok` — BlockBridge server → client
 
-#### `vauth` — 클라이언트 → 블록브릿지 서버
+Phases: `unverified`
 
-단계: `unverified`
+The new device key was accepted. Next, send the game nickname with vauth to get a verification address.
 
-게임 닉네임을 알리고 일회용 인증 주소를 받는다(다시 보내면 앞 코드는 무효, 연결당 10번까지).
+No fields
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `nick` | 글 (string) | 필수 | 최대 16자 / 모양 ^[A-Za-z0-9_]{3,16}$ | 마인크래프트(자바) 닉네임 |
+Example:
 
-#### `nickbad` — 블록브릿지 서버 → 클라이언트
+```json
+{"t":"keyok"}
+```
 
-단계: `unverified`
+#### `vauth` — Client → BlockBridge server
 
-닉네임 형식이 틀렸다.
+Phases: `unverified`
 
-필드 없음 (`{"t":"nickbad"}`)
+Sends the game nickname and receives a one-time verification address (sending again invalidates the previous code; up to 10 times per connection).
 
-#### `vauthoff` — 블록브릿지 서버 → 클라이언트
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `nick` | string (`string`) | Required | max 16 chars / pattern `^[A-Za-z0-9_]{3,16}$` | Minecraft (Java Edition) nickname |
 
-단계: `unverified`
+Example:
 
-지금은 게임 주소 인증을 쓸 수 없다(잠시 뒤 다시).
+```json
+{"t":"vauth","nick":"Steve"}
+```
 
-필드 없음 (`{"t":"vauthoff"}`)
+#### `nickbad` — BlockBridge server → client
 
-#### `vauth` — 블록브릿지 서버 → 클라이언트
+Phases: `unverified`
 
-단계: `unverified`
+The nickname format is wrong.
 
-인증 주소. 사용자가 이 주소(host)로 마인크래프트에 접속하면 블록브릿지 서버가 모장 정품 확인(hasJoined)으로 계정을 확인한다. 만료되면 4412 로 닫힌다.
+No fields
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `code` | 글 (string) | 필수 | 최대 6자 | 6자리 숫자 |
-| `host` | 글 (string) | 필수 | 최대 80자 | 접속할 주소 v######.<도메인> |
-| `ttl` | 정수 (int) | 필수 | 1~3600 | 남은 수명(초) |
-| `nick` | 글 (string) | 필수 | 최대 16자 | 코드가 묶인 닉네임 |
+Example:
 
-#### `vseen` — 블록브릿지 서버 → 클라이언트
+```json
+{"t":"nickbad"}
+```
 
-단계: `unverified`
+#### `vauthoff` — BlockBridge server → client
 
-첫 접속을 받았다: 같은 주소로 한 번 더 접속하면 확인이 끝난다(사기 방지 두 번 접속).
+Phases: `unverified`
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `ttl` | 정수 (int) | 필수 | 1~3600 | 두 번째 접속까지 남은 시간(초) |
+Game-address verification is unavailable right now (try again later).
 
-#### `verified` — 블록브릿지 서버 → 클라이언트
+No fields
 
-단계: `unverified`
+Example:
 
-정품 확인 끝. 이 기기 열쇠가 그 계정(UUID)에 등록됐다(remember:false 면 이 연결 동안만).
+```json
+{"t":"vauthoff"}
+```
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `name` | 글 (string) | 필수 | 최대 16자 | 모장이 확인한 닉네임 |
+#### `vauth` — BlockBridge server → client
 
-#### `acct` — 블록브릿지 서버 → 클라이언트
+Phases: `unverified`
 
-단계: `idle`
+Verification address. When the user joins this address (host) in Minecraft, the BlockBridge server checks the account with Mojang's session check (hasJoined). Closes with 4412 when it expires.
 
-인증된 계정. 이어서 servers 가 온다.
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `code` | string (`string`) | Required | max 6 chars | 6 digits |
+| `host` | string (`string`) | Required | max 80 chars | Address to join, v######.\<domain> |
+| `ttl` | integer (`int`) | Required | 1–3600 | Remaining lifetime (seconds) |
+| `nick` | string (`string`) | Required | max 16 chars | Nickname the code is bound to |
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `name` | 글 (string) | 필수 | 최대 24자 | 닉네임 |
+Example:
 
-#### `servers` — 블록브릿지 서버 → 클라이언트
+```json
+{"t":"vauth","code":"123456","host":"v123456.blockbrg.com","ttl":120,"nick":"Steve"}
+```
 
-단계: `idle` `claim`
+#### `vseen` — BlockBridge server → client
 
-이 계정이 지금 접속해 있다고 플러그인이 알린 마인크래프트 서버 목록. 바뀔 때와 5초마다 온다.
+Phases: `unverified`
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `s` | 목록 (array) | 필수 | 최대 100개 / 항목 { i: 항목 번호(연결마다 다른 불투명 값), n: 서버 이름, c: 접속 인원, k: 1=허용한 적 있음 / 0=처음 } | 서버 목록 |
-| `sel` | 글 (string) | 필수 | 최대 16자 | 마지막에 쓴 서버의 항목 번호(없으면 빈 글) |
+First join received: joining the same address once more completes the check (two joins, to prevent fraud).
 
-#### `pick` — 클라이언트 → 블록브릿지 서버
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `ttl` | integer (`int`) | Required | 1–3600 | Time left for the second join (seconds) |
 
-단계: `idle`
+Example:
 
-서버를 고른다. 허용한 적 있으면 바로 hello, 처음이면 claim.
+```json
+{"t":"vseen","ttl":104}
+```
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `i` | 글 (string) | 필수 | 최대 16자 | servers 의 항목 번호 |
+#### `verified` — BlockBridge server → client
 
-#### `claim` — 블록브릿지 서버 → 클라이언트
+Phases: `unverified`
 
-단계: `claim`
+Account check complete. This device key is now registered to that account (UUID) (only for this connection if remember:false).
 
-처음 보는 서버: 서버·플레이어 이름을 보여 주고 사용자에게 허용/거절을 받는다(마이크를 넘겨도 되는지).
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `name` | string (`string`) | Required | max 16 chars | Nickname confirmed by Mojang |
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `server` | 글 (string) | 필수 | 최대 40자 | 서버 이름 |
-| `player` | 글 (string) | 필수 | 최대 24자 | 그 서버에서의 플레이어 이름 |
-| `stok` | 글 (string) | 필수 | 최대 32자 | 이 연결의 확인 토큰 — allow/deny 에 그대로 돌려준다 |
+Example:
 
-#### `allow` — 클라이언트 → 블록브릿지 서버
+```json
+{"t":"verified","name":"Steve"}
+```
 
-단계: `claim`
+#### `acct` — BlockBridge server → client
 
-허용. 이 기기가 그 서버를 기억하고 바로 연결한다.
+Phases: `idle`
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `stok` | 글 (string) | 필수 | 최대 32자 | claim 의 stok |
+Authenticated account. servers follows.
 
-#### `deny` — 클라이언트 → 블록브릿지 서버
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `name` | string (`string`) | Required | max 24 chars | Nickname |
 
-단계: `claim`
+Example:
 
-거절. 목록으로 돌아간다.
+```json
+{"t":"acct","name":"Steve"}
+```
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `stok` | 글 (string) | 필수 | 최대 32자 | claim 의 stok |
+#### `servers` — BlockBridge server → client
 
-#### `approved` — 블록브릿지 서버 → 클라이언트
+Phases: `idle` `claim`
 
-단계: `claim`
+Minecraft servers the plugin reports this account is currently on. Sent when it changes and every 5 seconds.
 
-허용을 받았다. 곧 hello 가 온다.
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `s` | array (`array`) | Required | max 100 items / items: { i: entry id (opaque, differs per connection), n: server name, c: players online, k: 1 = approved before / 0 = first time } | Server list |
+| `sel` | string (`string`) | Required | max 16 chars | Entry id of the server used last (empty string if none) |
 
-필드 없음 (`{"t":"approved"}`)
+Example:
 
-#### `denied` — 블록브릿지 서버 → 클라이언트
+```json
+{"t":"servers","s":[{"i":"AD4lObFbRB","n":"Cozy Fox","c":4,"k":1}],"sel":"AD4lObFbRB"}
+```
 
-단계: `idle` `claim`
+#### `pick` — Client → BlockBridge server
 
-거절됐거나 시간이 지났다(또는 같은 사람의 다른 기기가 그 서버를 확인 중). 목록으로 돌아간다.
+Phases: `idle`
 
-필드 없음 (`{"t":"denied"}`)
+Choose a server. hello follows directly if it was approved before; claim if it is the first time.
 
-#### `hello` — 블록브릿지 서버 → 클라이언트
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `i` | string (`string`) | Required | max 16 chars | Entry id from servers |
 
-단계: `idle` `claim` `live`
+Example:
 
-서버 음성에 연결됐다.
+```json
+{"t":"pick","i":"AD4lObFbRB"}
+```
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `sid` | 정수 (int) | 필수 | 1~65000 | 내 연결 번호 |
-| `server` | 글 (string) | 필수 | 최대 40자 | 서버 이름 |
-| `name` | 글 (string) | 필수 | 최대 24자 | 내 플레이어 이름 |
-| `role` | 값 중 하나 (enum) | 필수 | both · talk · listen · none | 이 기기의 역할 |
-| `multi` | 참/거짓 (bool) | 필수 |  | true = 같은 사람의 다른 기기가 이미 붙어 있어서, 그 기기가 맡지 않은 역할만 받았다 |
+#### `claim` — BlockBridge server → client
 
-#### `me` — 블록브릿지 서버 → 클라이언트
+Phases: `claim`
 
-단계: `live`
+Server seen for the first time: show the server and player names and ask the user to allow or deny (whether the microphone may be handed to it).
 
-내 상태(바뀔 때만).
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `server` | string (`string`) | Required | max 40 chars | Server name |
+| `player` | string (`string`) | Required | max 24 chars | Player name on that server |
+| `stok` | string (`string`) | Required | max 32 chars | Confirmation token of this connection — send it back unchanged in allow/deny |
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `online` | 참/거짓 (bool) | 필수 |  | 게임에 접속해 있는가 |
-| `name` | 글 (string) | 필수 | 최대 24자 | 플레이어 이름 |
-| `kind` | 값 중 하나 (enum) | 필수 | web · mod | 이 기기의 클라이언트 종류 |
-| `role` | 값 중 하나 (enum) | 필수 | both · talk · listen · none | 이 기기의 역할 |
-| `speak` | 참/거짓 (bool) | 필수 |  | 지금 말할 수 있는가 |
-| `listen` | 참/거짓 (bool) | 필수 |  | 지금 들을 수 있는가 |
-| `why` | 글 (string) | 필수 | 최대 60자 | 못 하는 까닭(코드 no-use·perm-speak·perm-listen·muted 또는 안내 글, 없으면 빈 글) |
-| `cast` | 목록 (array) | 필수 | 최대 20개 / 항목 채널 이름 | 말하는 채널 |
-| `hear` | 목록 (array) | 필수 | 최대 20개 / 항목 채널 이름 | 듣는 채널 |
-| `room` | 글 (string) | 필수 | 최대 24자 | 채널 안 사람끼리만 들리는 채널(없으면 빈 글) |
-| `range` | 정수 (int) | 필수 | 0~128 | 서버 기본 거리(블록) |
+Example:
 
-#### `who` — 블록브릿지 서버 → 클라이언트
+```json
+{"t":"claim","server":"Cozy Fox","player":"Steve","stok":"WqcxlNsBlKQF7YchJDVdJePJ"}
+```
 
-단계: `live`
+#### `allow` — Client → BlockBridge server
 
-같은 서버 음성에 붙은 사람(들어올 때마다).
+Phases: `claim`
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `sid` | 정수 (int) | 필수 | 1~65000 | 연결 번호 |
-| `name` | 글 (string) | 필수 | 최대 24자 | 플레이어 이름 |
-| `same` | 참/거짓 (bool) | 필수 |  | true = 나의 다른 기기(목록에 보이지 않게) |
-| `dev` | 글 (string) | 선택 | 최대 40자 | same 일 때만: 그 기기 이름('웹' 또는 '모드(이름)') |
+Allow. This device remembers the server and connects right away.
 
-#### `gone` — 블록브릿지 서버 → 클라이언트
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `stok` | string (`string`) | Required | max 32 chars | stok from claim |
 
-단계: `live`
+Example:
 
-그 연결이 나갔다.
+```json
+{"t":"allow","stok":"WqcxlNsBlKQF7YchJDVdJePJ"}
+```
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `sid` | 정수 (int) | 필수 | 1~65000 | 연결 번호 |
+#### `deny` — Client → BlockBridge server
 
-#### `talk` — 블록브릿지 서버 → 클라이언트
+Phases: `claim`
 
-단계: `live`
+Deny. Back to the list.
 
-지금 말하는 사람 중 내가 실제로 듣는 사람만(바뀔 때만).
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `stok` | string (`string`) | Required | max 32 chars | stok from claim |
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `s` | 목록 (array) | 필수 | 최대 500개 / 항목 { i: sid, n: 이름, b: 1=채널로만 들림 } | 말하는 사람 |
+Example:
 
-#### `pvs` — 블록브릿지 서버 → 클라이언트
+```json
+{"t":"deny","stok":"WqcxlNsBlKQF7YchJDVdJePJ"}
+```
 
-단계: `live`
+#### `approved` — BlockBridge server → client
 
-사람별 음량(내가 정한 값, 바뀔 때만).
+Phases: `claim`
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `m` | 객체 (object) | 필수 | 항목 { sid: 0~200 } | 연결 번호별 음량(%) |
+Approval received. hello follows shortly.
 
-#### `pv` — 클라이언트 → 블록브릿지 서버
+No fields
 
-단계: `live`
+Example:
 
-사람별 음량 바꾸기(플러그인에 전해져 게임 설정과 같은 값이 된다). 단계: 0·20·40·60·80·100·125·150·200 에 맞춘다.
+```json
+{"t":"approved"}
+```
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `id` | 정수 (int) | 필수 | 1~65000 | 대상 sid |
-| `v` | 정수 (int) | 필수 | 0~200 | 음량(%) |
+#### `denied` — BlockBridge server → client
 
-#### `role` — 클라이언트 → 블록브릿지 서버
+Phases: `idle` `claim`
 
-단계: `live`
+Denied or timed out (or another device of the same person is confirming that server). Back to the list.
 
-이 기기의 역할. 같은 사람의 두 기기는 역할이 겹치지 않는다(나중에 정한 기기가 이긴다).
+No fields
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `role` | 값 중 하나 (enum) | 필수 | both · talk · listen · none | both 말하고 듣기 · talk 말하기만 · listen 듣기만 · none 둘 다 끔 |
+Example:
 
-#### `role` — 블록브릿지 서버 → 클라이언트
+```json
+{"t":"denied"}
+```
 
-단계: `live`
+#### `hello` — BlockBridge server → client
 
-다른 기기가 역할을 가져가서 이 기기의 역할이 바뀌었다.
+Phases: `idle` `claim` `live`
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `role` | 값 중 하나 (enum) | 필수 | both · talk · listen · none | 바뀐 역할 |
+Connected to the server's voice.
 
-#### `leave` — 클라이언트 → 블록브릿지 서버
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `sid` | integer (`int`) | Required | 1–65000 | My connection number |
+| `server` | string (`string`) | Required | max 40 chars | Server name |
+| `name` | string (`string`) | Required | max 24 chars | My player name |
+| `role` | enum (`enum`) | Required | `both` · `talk` · `listen` · `none` | Role of this device |
+| `multi` | boolean (`bool`) | Required | — | true = another device of the same person is already connected, so this one only got the roles that device does not hold |
 
-단계: `live`
+Example:
 
-서버 음성에서 나와 목록으로(4418 로 닫힌다, 인증은 그대로). 다시 붙을 때 fresh:true.
+```json
+{"t":"hello","sid":12,"server":"Cozy Fox","name":"Steve","role":"both","multi":false}
+```
 
-필드 없음 (`{"t":"leave"}`)
+#### `me` — BlockBridge server → client
 
-#### `unlink` — 클라이언트 → 블록브릿지 서버
+Phases: `live`
 
-단계: `idle` `claim` `live` `ptt`
+My state (only when it changes).
 
-이 기기 등록 취소(4416 으로 닫힌다). 클라이언트도 개인키를 지운다. 말하기 키 기기가 스스로 짝을 풀 때도 이것이다.
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `online` | boolean (`bool`) | Required | — | Whether I am in the game |
+| `name` | string (`string`) | Required | max 24 chars | Player name |
+| `kind` | enum (`enum`) | Required | `web` · `mod` | Client kind of this device |
+| `role` | enum (`enum`) | Required | `both` · `talk` · `listen` · `none` | Role of this device |
+| `speak` | boolean (`bool`) | Required | — | Whether I can talk now |
+| `listen` | boolean (`bool`) | Required | — | Whether I can listen now |
+| `why` | string (`string`) | Required | max 60 chars | Why not (code no-use, perm-speak, perm-listen, muted, or a notice text; empty string if none) |
+| `cast` | array (`array`) | Required | max 20 items / items: channel name | Channels I talk to |
+| `hear` | array (`array`) | Required | max 20 items / items: channel name | Channels I listen to |
+| `room` | string (`string`) | Required | max 24 chars | Channel audible only among people in it (empty string if none) |
+| `range` | integer (`int`) | Required | 0–128 | Server default distance (blocks) |
 
-필드 없음 (`{"t":"unlink"}`)
+Example:
 
-#### `pttlink` — 블록브릿지 서버 → 클라이언트
+```json
+{"t":"me","online":true,"name":"Steve","kind":"mod","role":"both","speak":true,"listen":true,"why":"","cast":[],"hear":["team"],"room":"","range":48}
+```
 
-단계: `live`
+#### `who` — BlockBridge server → client
 
-음성 웹: 이 플레이어의 말하기 키 기기 상태와 설정. 마인크래프트 서버 음성에 붙을 때와 바뀔 때 온다.
+Phases: `live`
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `paired` | 참/거짓 (bool) | 필수 |  | 말하기 키 기기가 등록돼 있는가 |
-| `linked` | 참/거짓 (bool) | 필수 |  | 말하기 키 기기가 지금 블록브릿지 서버에 연결돼 있는가(false 가 오면 말하기 키는 끔으로 본다) |
-| `vk` | 정수 (int) | 필수 | 0~255 | 기기가 지켜보는 키(윈도우 가상 키 코드). 0 = 모름(연결 안 됨) |
-| `auto` | 참/거짓 (bool) | 선택 |  | 윈도우를 켤 때 같이 켜지는가(말하기 키 도우미만. PC 앱이면 없음) |
-| `src` | 값 중 하나 (enum) | 선택 | helper · pc | 연결된 기기 종류(연결 안 됨이면 없음) |
+A person connected to the same server voice (each time someone joins).
 
-#### `pttreq` — 클라이언트 → 블록브릿지 서버
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `sid` | integer (`int`) | Required | 1–65000 | Connection number |
+| `name` | string (`string`) | Required | max 24 chars | Player name |
+| `same` | boolean (`bool`) | Required | — | true = another device of mine (do not show it in the list) |
+| `dev` | string (`string`) | Optional | max 40 chars | Only when same: name of that device ('웹' or '모드(\<name>)') |
 
-단계: `idle` `live`
+Example:
 
-음성 웹만(인증된 뒤): 주소의 ?ptt= 로 받은 짝 요청이 살아 있는지 묻는다. 처음 물은 플레이어에게 묶인다(다른 플레이어는 확인할 수 없다). 연결당 pttReqPerConn 번까지.
+```json
+{"t":"who","sid":13,"name":"Alex","same":false}
+```
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `tok` | 글 (string) | 필수 | 최대 109자 / 모양 ^[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{86}$ | <rid>.<sig> |
+#### `gone` — BlockBridge server → client
 
-#### `pttreq` — 블록브릿지 서버 → 클라이언트
+Phases: `live`
 
-단계: `idle` `live`
+That connection left.
 
-짝 요청 확인 결과. ok:false 면 없음·만료·이미 쓰임·다른 플레이어·다른 인터넷 연결을 가르지 않는다.
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `sid` | integer (`int`) | Required | 1–65000 | Connection number |
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `ok` | 참/거짓 (bool) | 필수 |  | 확인할 수 있는 요청인가 |
-| `near` | 참/거짓 (bool) | 필수 |  | true = 기기와 이 화면이 같은 인터넷 연결(같은 공인 IP, IPv6 는 /64)에서 왔다. false = 알 수 없음(IPv4·IPv6 가 섞임). 같은 종류인데 다르면 ok:false |
-| `src` | 값 중 하나 (enum) | 선택 | helper · pc | 요청한 기기 종류(ok 일 때) |
+Example:
 
-#### `pttpair` — 클라이언트 → 블록브릿지 서버
+```json
+{"t":"gone","sid":13}
+```
 
-단계: `idle` `live`
+#### `talk` — BlockBridge server → client
 
-음성 웹만: 짝 요청에 답한다. allow:true 면 그 기기 공개키를 이 연결의 검증된 플레이어에 등록하고, false 면 요청을 지운다(기기 연결은 4416).
+Phases: `live`
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `tok` | 글 (string) | 필수 | 최대 109자 / 모양 ^[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{86}$ | <rid>.<sig> |
-| `allow` | 참/거짓 (bool) | 필수 |  | true = 연결 · false = 거절 |
+People currently talking whom I actually hear (only when it changes).
 
-#### `pttpaired` — 블록브릿지 서버 → 클라이언트
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `s` | array (`array`) | Required | max 500 items / items: { i: sid, n: name, b: 1 = heard only through a channel } | People talking |
 
-단계: `idle` `live`
+Example:
 
-pttpair 결과.
+```json
+{"t":"talk","s":[{"i":13,"n":"Alex","b":0}]}
+```
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `ok` | 참/거짓 (bool) | 필수 |  | true = 짝을 맺었다 |
+#### `pvs` — BlockBridge server → client
 
-#### `pttset` — 클라이언트 → 블록브릿지 서버
+Phases: `live`
 
-단계: `live`
+Per-person volume (values I set; only when it changes).
 
-음성 웹만: 이 플레이어의 말하기 키 기기 설정을 바꾼다. 기기가 연결돼 있을 때만 전해지고, 기기가 적용한 값은 pttlink 로 돌아온다.
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `m` | object (`object`) | Required | items: { sid: 0–200 } | Volume (%) per connection number |
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `vk` | 정수 (int) | 선택 | 1~255 | 윈도우 가상 키 코드. 쓸 수 있는 키: A~Z(65~90)·0~9(48~57)·F1~F24(112~135)·숫자판 0~9(96~105)·마우스 가운데 단추(4)·옆 단추 4(5)·옆 단추 5(6). 기기는 그 밖의 값을 받지 않는다 |
-| `auto` | 참/거짓 (bool) | 선택 |  | 윈도우를 켤 때 같이 켜기(말하기 키 도우미만) |
+Example:
 
-#### `pttunlink` — 클라이언트 → 블록브릿지 서버
+```json
+{"t":"pvs","m":{"13":80}}
+```
 
-단계: `live`
+#### `pv` — Client → BlockBridge server
 
-음성 웹만: 이 플레이어의 말하기 키 기기 짝을 푼다(기기가 연결돼 있으면 4416 으로 끊긴다). 연결돼 있지 않아도 등록은 지워진다.
+Phases: `live`
 
-필드 없음 (`{"t":"pttunlink"}`)
+Change a per-person volume (passed to the plugin so it matches the in-game setting). Snapped to the steps 0, 20, 40, 60, 80, 100, 125, 150, 200.
 
-#### `ptt` — 블록브릿지 서버 → 클라이언트
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `id` | integer (`int`) | Required | 1–65000 | Target sid |
+| `v` | integer (`int`) | Required | 0–200 | Volume (%) |
 
-단계: `live`
+Example:
 
-음성 웹: 짝 맺은 도우미의 말하기 키 상태를 그대로 전한다. 도우미가 끊기거나 pttStaleMs 동안 소식이 없으면 on:false 가 온다.
+```json
+{"t":"pv","id":13,"v":80}
+```
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `on` | 참/거짓 (bool) | 필수 |  | true = 키를 누르고 있다 |
+#### `role` — Client → BlockBridge server
 
-#### `pairneed` — 블록브릿지 서버 → 클라이언트
+Phases: `live`
 
-단계: `pair`
+Role of this device. Two devices of the same person never share a role (the device that sets it last wins).
 
-말하기 키 기기: 새 열쇠를 확인했다. 기기가 만든 1회용 요청 id 와 그 서명을 pairreq 로 보낸다(게임 주소 인증은 하지 않는다).
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `role` | enum (`enum`) | Required | `both` · `talk` · `listen` · `none` | both = talk and listen · talk = talk only · listen = listen only · none = both off |
 
-필드 없음 (`{"t":"pairneed"}`)
+Example:
 
-#### `pairreq` — 클라이언트 → 블록브릿지 서버
+```json
+{"t":"role","role":"listen"}
+```
 
-단계: `pair`
+#### `role` — BlockBridge server → client
 
-말하기 키 기기: 짝 요청. rid 는 기기가 만든 무작위 16바이트(base64url 22자), sig 는 pairPayload 서명. 연결 하나에 한 번. 받으면 pairwait 가 온다.
+Phases: `live`
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `rid` | 글 (string) | 필수 | 최대 22자 / 모양 ^[A-Za-z0-9_-]{22}$ | 기기가 만든 1회용 요청 id |
-| `sig` | 글 (string) | 필수 | 최대 86자 / 모양 ^[A-Za-z0-9_-]{86}$ | pairPayload(bb-voice-v1-pair\|host\|rid) 의 P1363 서명(base64url) |
-| `src` | 값 중 하나 (enum) | 필수 | helper · pc | helper = 말하기 키 도우미 · pc = 블록브릿지 PC 앱 |
+Another device took a role, so this device's role changed.
 
-#### `pairwait` — 블록브릿지 서버 → 클라이언트
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `role` | enum (`enum`) | Required | `both` · `talk` · `listen` · `none` | New role |
 
-단계: `pair`
+Example:
 
-짝 요청을 받았다. 기기는 이 PC 의 기본 브라우저로 음성 웹 주소에 ?ptt=<rid>.<sig> 를 붙여 연다. 플레이어가 음성 웹에서 확인하면 paired, 거절하면 4416, 수명이 지나면 4412 로 닫힌다.
+```json
+{"t":"role","role":"talk"}
+```
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `ttl` | 정수 (int) | 필수 | 1~3600 | 남은 수명(초) |
+#### `leave` — Client → BlockBridge server
 
-#### `paired` — 블록브릿지 서버 → 클라이언트
+Phases: `live`
 
-단계: `pair`
+Leave the server voice and go back to the list (closes with 4418; authentication is kept). Reconnect with fresh:true.
 
-짝을 맺었다. 이 열쇠가 그 플레이어의 말하기 키 기기로 등록됐다(한 사람에 pttPerPlayer 개: 앞 기기는 등록 취소). 이어서 pttok 이 온다.
+No fields
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `name` | 글 (string) | 필수 | 최대 24자 | 짝 맺은 플레이어 닉네임 |
+Example:
 
-#### `pttok` — 블록브릿지 서버 → 클라이언트
+```json
+{"t":"leave"}
+```
 
-단계: `ptt`
+#### `unlink` — Client → BlockBridge server
 
-말하기 키 도우미로 연결됐다. 그 플레이어의 음성 웹 연결 상태가 바뀔 때마다 다시 온다.
+Phases: `idle` `claim` `live` `ptt`
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `name` | 글 (string) | 필수 | 최대 24자 | 짝 맺은 플레이어 닉네임 |
-| `web` | 참/거짓 (bool) | 필수 |  | 그 플레이어의 음성 웹이 지금 마인크래프트 서버 음성에 연결돼 있는가 |
+Unregister this device (closes with 4416). The client deletes its private key too. A push-to-talk device also uses this to remove its own pairing.
 
-#### `pttcfg` — 클라이언트 → 블록브릿지 서버
+No fields
 
-단계: `ptt`
+Example:
 
-말하기 키 기기: 지금 설정을 알린다. pttok 을 받은 뒤 한 번, 설정이 바뀔 때마다. 블록브릿지 서버는 저장하지 않고 음성 웹에 pttlink 로 전한다.
+```json
+{"t":"unlink"}
+```
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `vk` | 정수 (int) | 필수 | 1~255 | 지켜보는 키(윈도우 가상 키 코드) |
-| `auto` | 참/거짓 (bool) | 선택 |  | 윈도우를 켤 때 같이 켜지는가(바꿀 수 있는 기기만 보낸다) |
-| `src` | 값 중 하나 (enum) | 필수 | helper · pc | helper = 말하기 키 도우미 · pc = 블록브릿지 PC 앱 |
+#### `pttlink` — BlockBridge server → client
 
-#### `pttset` — 블록브릿지 서버 → 클라이언트
+Phases: `live`
 
-단계: `ptt`
+Voice web page: state and settings of this player's push-to-talk device. Sent on joining a Minecraft server's voice and whenever it changes.
 
-말하기 키 기기: 음성 웹에서 바꾼 설정. 기기는 쓸 수 있는 값만 적용하고 pttcfg 로 지금 설정을 다시 알린다.
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `paired` | boolean (`bool`) | Required | — | Whether a push-to-talk device is registered |
+| `linked` | boolean (`bool`) | Required | — | Whether the push-to-talk device is connected to the BlockBridge server now (when false arrives, treat push-to-talk as off) |
+| `vk` | integer (`int`) | Required | 0–255 | Key the device watches (Windows virtual-key code). 0 = unknown (not connected) |
+| `auto` | boolean (`bool`) | Optional | — | Whether it starts with Windows (push-to-talk helper only; absent for the PC app) |
+| `src` | enum (`enum`) | Optional | `helper` · `pc` | Kind of the connected device (absent when not connected) |
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `vk` | 정수 (int) | 선택 | 1~255 | 윈도우 가상 키 코드. 쓸 수 있는 키: A~Z(65~90)·0~9(48~57)·F1~F24(112~135)·숫자판 0~9(96~105)·마우스 가운데 단추(4)·옆 단추 4(5)·옆 단추 5(6). 기기는 그 밖의 값을 받지 않는다 |
-| `auto` | 참/거짓 (bool) | 선택 |  | 윈도우를 켤 때 같이 켜기 |
+Example:
 
-#### `ptt` — 클라이언트 → 블록브릿지 서버
+```json
+{"t":"pttlink","paired":true,"linked":true,"vk":86,"auto":true,"src":"helper"}
+```
 
-단계: `ptt`
+#### `pttreq` — Client → BlockBridge server
 
-말하기 키 상태. 누르면 on:true, 떼면 on:false. 누르고 있는 동안 pttRefreshMs 마다 on:true 를 다시 보낸다. 블록브릿지 서버는 같은 플레이어의 음성 웹 연결에 그대로 전한다. 이 연결은 소리 조각을 보낼 수도 받을 수도 없다.
+Phases: `idle` `live`
 
-| 필드 | 타입 | 필수 | 한도 | 설명 |
-|---|---|---|---|---|
-| `on` | 참/거짓 (bool) | 필수 |  | true = 키를 누르고 있다 |
+Voice web page only (after authentication): asks whether the pair request received via ?ptt= in the URL is still valid. Bound to the first player who asks (other players cannot check it). Up to pttReqPerConn times per connection.
 
-### 소리
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `tok` | string (`string`) | Required | max 109 chars / pattern `^[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{86}$` | \<rid>.\<sig> |
 
-| 항목 | 값 |
-|---|---|
-| 표본 빈도 | 16000Hz |
-| 채널 | 모노(1) |
-| 부호화 | G.711 μ-law |
-| 조각 길이 | 20ms (320표본) |
-| 조각 크기 | 320바이트 |
+Example:
 
-#### 이진 메시지 종류 1 — 클라이언트 → 블록브릿지 서버 (323바이트)
+```json
+{"t":"pttreq","tok":"3CrUZL5uLdXU5BRZeLfsxA.OU7WnyFnu_K2idl65wpgje37spHYw9I7_Th6ir04Uv-BSQKuIPOg7_0sjIr0gU56aSOA_ww_lbKC_HF05xH0sQ"}
+```
 
-내 목소리 한 조각. 말할 때만 보낸다.
+#### `pttreq` — BlockBridge server → client
 
-| 순서 | 이름 | 바이트 | 설명 |
-|---|---|---|---|
-| 1 | `type` | 1 | 항상 1 |
-| 2 | `seq` | 2 | 순번(부호 없는 16비트, 빅엔디언, 0~65535 순환) |
-| 3 | `audio` | 320 | μ-law 320바이트(16kHz 모노 20ms) |
+Phases: `idle` `live`
 
-#### 이진 메시지 종류 2 — 블록브릿지 서버 → 클라이언트 (326바이트)
+Result of the pair request check. ok:false does not distinguish missing, expired, already used, another player, or a different internet connection.
 
-다른 사람 목소리 한 조각. 거리·채널·사람별 음량은 블록브릿지 서버가 이미 소리에 반영했다.
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `ok` | boolean (`bool`) | Required | — | Whether the request can be confirmed |
+| `near` | boolean (`bool`) | Required | — | true = the device and this page came from the same internet connection (same public IP; /64 for IPv6). false = unknown (IPv4 and IPv6 mixed). If both are the same family but differ, ok is false |
+| `src` | enum (`enum`) | Optional | `helper` · `pc` | Kind of the requesting device (when ok) |
 
-| 순서 | 이름 | 바이트 | 설명 |
-|---|---|---|---|
-| 1 | `type` | 1 | 항상 2 |
-| 2 | `sid` | 2 | 말한 사람의 연결 번호(who 의 sid, 빅엔디언) |
-| 3 | `flags` | 1 | 128 비트 = 채널로만 들리는 소리, 낮은 7비트 = 재생 음량(0~127, 지금은 늘 127) |
-| 4 | `seq` | 2 | 말한 사람이 붙인 순번(빅엔디언) |
-| 5 | `audio` | 320 | μ-law 320바이트 |
+Example:
 
-### 한도
+```json
+{"t":"pttreq","ok":true,"near":true,"src":"helper"}
+```
 
-| 이름 | 값 | 설명 |
-|---|---|---|
-| `authWaitMs` | 5000 | 연결 뒤 첫 메시지(auth)를 기다리는 시간 |
-| `nonceTtlMs` | 30000 | 도전값(nonce) 수명 — 이 안에 sign 을 보내야 한다(1회용) |
-| `signFailMax` | 5 | 같은 기기 열쇠(kid)로 서명 실패를 허용하는 횟수(아래 시간 창 안) |
-| `signFailIpMax` | 20 | 같은 IP 에서 서명 실패를 허용하는 횟수(아래 시간 창 안) |
-| `signFailWindowMs` | 600000 | 서명 실패를 세는 시간 창 |
-| `upgradesPerIpPerMin` | 60 | 같은 IP 의 웹소켓 연결 요청(분당) |
-| `sessionsPerIpPerMin` | 20 | 같은 IP 가 새 음성 세션을 여는 횟수(분당) |
-| `firstMsgMaxBytes` | 400 | auth·sign 메시지 크기 상한 |
-| `textMaxBytes` | 300 | 그 밖의 글(JSON) 메시지 크기 상한 |
-| `cmdPer10s` | 20 | 연결 뒤 명령(role·leave·unlink) 수(10초당) |
-| `pvPerSec` | 12 | 사람별 음량 변경(pv) 수(초당) |
-| `framesPerSec` | 60 | 보내는 소리 조각 수(초당, 넘으면 버린다. 20ms 조각이면 50개가 정상) |
-| `devicesPerPlayer` | 2 | 한 사람(마인크래프트 계정)이 한 서버에 동시에 붙일 수 있는 기기 수(웹·모드 합쳐서). 세 번째는 거절 |
-| `vauthTtlMs` | 120000 | 게임 주소 인증 코드 수명 |
-| `claimTtlMs` | 20000 | 처음 보는 마인크래프트 서버 허용 확인을 기다리는 시간 |
-| `probeMs` | 3000 | 같은 기기 열쇠가 다른 IP 에서 붙을 때 앞 연결이 살아 있는지 확인하는 시간 |
-| `pingMs` | 25000 | 블록브릿지 서버가 보내는 웹소켓 ping 간격(답이 없으면 끊는다) |
-| `pttPerPlayer` | 1 | 한 사람(마인크래프트 계정)이 등록해 둘 수 있는 말하기 키 기기 수(말하기 키 도우미·PC 앱 합쳐서). 소리 기기가 아니라서 devicesPerPlayer(소리 기기 2대)에는 세지 않는다. 새 기기와 짝을 맺으면 앞 기기는 등록 취소(4416) |
-| `pttPairTtlMs` | 600000 | 말하기 키 기기의 짝 요청 수명(1회용). 이 안에 음성 웹에서 확인해야 한다(인증부터 하는 시간 포함). 지나면 기기 연결은 4412 |
-| `pttReqPerConn` | 10 | 음성 웹 연결 하나가 짝 요청을 확인(pttreq·pttpair)할 수 있는 횟수 |
-| `pttPerSec` | 20 | 도우미가 보내는 ptt 메시지 수(초당, 넘으면 버린다) |
-| `pttRefreshMs` | 1000 | 도우미가 키를 누르고 있는 동안 {"t":"ptt","on":true} 를 다시 보내는 간격 |
-| `pttStaleMs` | 3000 | on 뒤에 이 시간 동안 소식이 없으면 블록브릿지 서버와 음성 웹이 끔으로 본다(켜진 채로 남지 않게) |
+#### `pttpair` — Client → BlockBridge server
 
-### 닫힘 코드
+Phases: `idle` `live`
 
-| 코드 | 이름 | 뜻 | 다시 연결 |
-|---|---|---|---|
-| 4400 | `bad` | 첫 메시지가 틀렸다(형식·필드·Origin 과 client 불일치) | 고친 뒤 |
-| 4401 | `auth-timeout` | auth 가 5초 안에 오지 않았다 | 바로 |
-| 4408 | `auth-failed` | 기기 확인 실패(서명 틀림·도전값 만료·모르는 기기·다른 공개키·기기 종류가 등록 때와 다름·짝 요청 서명 틀림). 모르는 기기면 열쇠를 지우고 새로 등록한다 | 새 열쇠로 |
-| 4409 | `replaced` | 같은 기기가 같은 IP 에서 다시 붙어 앞 연결을 바꿨다 | 하지 않음 |
-| 4410 | `server-off` | 마인크래프트 서버가 꺼졌다 | 서버가 켜진 뒤 |
-| 4412 | `code-expired` | 인증 주소·말하기 키 짝 요청이 만료됐다 | 바로(새 코드) |
-| 4414 | `busy` | 연결 요청·서명 실패가 너무 많다 | 잠시 뒤 |
-| 4416 | `unlinked` | 이 기기 등록을 취소했다(말하기 키 기기는 음성 웹에서 짝을 풀었거나 짝 요청을 거절했거나 같은 사람이 새 기기와 짝을 맺었을 때도) | 새 열쇠로 |
-| 4417 | `cloned` | 같은 기기 열쇠가 서로 다른 IP 에서 동시에 쓰였다: 둘 다 끊고 그 기기 등록을 취소했다 | 새 열쇠로, 다시 인증 |
-| 4418 | `left` | 서버 음성에서 나왔다(목록으로) | 바로(fresh:true) |
-| 4419 | `too-many-devices` | 이 계정은 이 서버에 이미 기기 2대가 붙어 있다 | 다른 기기를 끊은 뒤 |
-| 4420 | `maintenance` | 블록브릿지 점검·휴업 중 | 점검이 끝난 뒤 |
-| 4426 | `version` | 지원하지 않는 프로토콜 버전 | 클라이언트를 업데이트한 뒤 |
+Voice web page only: answers a pair request. allow:true registers that device's public key to the verified player of this connection; false deletes the request (the device connection gets 4416).
 
-### HTTP 거절 (웹소켓 연결 요청 단계)
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `tok` | string (`string`) | Required | max 109 chars / pattern `^[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{86}$` | \<rid>.\<sig> |
+| `allow` | boolean (`bool`) | Required | — | true = pair · false = reject |
 
-| 상태 | 뜻 |
-|---|---|
-| 403 | Origin 이 음성 웹 주소가 아니다(브라우저의 다른 사이트). Origin 이 없는 연결(모드)은 허용 |
-| 404 | 주소가 /voice/v1/ws 가 아니다 |
-| 429 | 같은 IP 의 연결 요청이 분당 한도를 넘었다 |
+Example:
+
+```json
+{"t":"pttpair","tok":"3CrUZL5uLdXU5BRZeLfsxA.OU7WnyFnu_K2idl65wpgje37spHYw9I7_Th6ir04Uv-BSQKuIPOg7_0sjIr0gU56aSOA_ww_lbKC_HF05xH0sQ","allow":true}
+```
+
+#### `pttpaired` — BlockBridge server → client
+
+Phases: `idle` `live`
+
+Result of pttpair.
+
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `ok` | boolean (`bool`) | Required | — | true = paired |
+
+Example:
+
+```json
+{"t":"pttpaired","ok":true}
+```
+
+#### `pttset` — Client → BlockBridge server
+
+Phases: `live`
+
+Voice web page only: changes this player's push-to-talk device settings. Delivered only while the device is connected; the values the device applied come back as pttlink.
+
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `vk` | integer (`int`) | Optional | 1–255 | Windows virtual-key code. Allowed keys: A–Z (65–90), 0–9 (48–57), F1–F24 (112–135), numpad 0–9 (96–105), middle mouse button (4), side button 4 (5), side button 5 (6). The device accepts no other values |
+| `auto` | boolean (`bool`) | Optional | — | Start with Windows (push-to-talk helper only) |
+
+Example:
+
+```json
+{"t":"pttset","vk":86,"auto":false}
+```
+
+#### `pttunlink` — Client → BlockBridge server
+
+Phases: `live`
+
+Voice web page only: removes this player's push-to-talk pairing (a connected device is disconnected with 4416). The registration is deleted even if the device is not connected.
+
+No fields
+
+Example:
+
+```json
+{"t":"pttunlink"}
+```
+
+#### `ptt` — BlockBridge server → client
+
+Phases: `live`
+
+Voice web page: forwards the key state of the paired helper as is. If the helper disconnects or nothing arrives for pttStaleMs, on:false is sent.
+
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `on` | boolean (`bool`) | Required | — | true = the key is held |
+
+Example:
+
+```json
+{"t":"ptt","on":true}
+```
+
+#### `pairneed` — BlockBridge server → client
+
+Phases: `pair`
+
+Push-to-talk device: the new key was accepted. Send a single-use request id created by the device and its signature in pairreq (no game-address verification).
+
+No fields
+
+Example:
+
+```json
+{"t":"pairneed"}
+```
+
+#### `pairreq` — Client → BlockBridge server
+
+Phases: `pair`
+
+Push-to-talk device: pair request. rid is 16 random bytes created by the device (base64url, 22 chars); sig is the pairPayload signature. Once per connection. pairwait follows.
+
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `rid` | string (`string`) | Required | max 22 chars / pattern `^[A-Za-z0-9_-]{22}$` | Single-use request id created by the device |
+| `sig` | string (`string`) | Required | max 86 chars / pattern `^[A-Za-z0-9_-]{86}$` | P1363 signature of pairPayload (bb-voice-v1-pair\|host\|rid), base64url |
+| `src` | enum (`enum`) | Required | `helper` · `pc` | helper = push-to-talk helper · pc = BlockBridge PC app |
+
+Example:
+
+```json
+{"t":"pairreq","rid":"3CrUZL5uLdXU5BRZeLfsxA","sig":"OU7WnyFnu_K2idl65wpgje37spHYw9I7_Th6ir04Uv-BSQKuIPOg7_0sjIr0gU56aSOA_ww_lbKC_HF05xH0sQ","src":"helper"}
+```
+
+#### `pairwait` — BlockBridge server → client
+
+Phases: `pair`
+
+Pair request received. The device opens the voice web address with ?ptt=\<rid>.\<sig> in this PC's default browser. When the player confirms in the voice web page, paired arrives; rejection closes the connection with 4416 and expiry with 4412.
+
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `ttl` | integer (`int`) | Required | 1–3600 | Remaining lifetime (seconds) |
+
+Example:
+
+```json
+{"t":"pairwait","ttl":600}
+```
+
+#### `paired` — BlockBridge server → client
+
+Phases: `pair`
+
+Paired. This key is now registered as the player's push-to-talk device (pttPerPlayer per person: the previous device is unregistered). pttok follows.
+
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `name` | string (`string`) | Required | max 24 chars | Nickname of the paired player |
+
+Example:
+
+```json
+{"t":"paired","name":"Steve"}
+```
+
+#### `pttok` — BlockBridge server → client
+
+Phases: `ptt`
+
+Connected as a push-to-talk helper. Sent again whenever the player's voice web connection state changes.
+
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `name` | string (`string`) | Required | max 24 chars | Nickname of the paired player |
+| `web` | boolean (`bool`) | Required | — | Whether the player's voice web page is connected to a Minecraft server's voice now |
+
+Example:
+
+```json
+{"t":"pttok","name":"Steve","web":true}
+```
+
+#### `pttcfg` — Client → BlockBridge server
+
+Phases: `ptt`
+
+Push-to-talk device: reports its current settings. Once after receiving pttok and whenever a setting changes. The BlockBridge server does not store it and forwards it to the voice web page as pttlink.
+
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `vk` | integer (`int`) | Required | 1–255 | Watched key (Windows virtual-key code) |
+| `auto` | boolean (`bool`) | Optional | — | Whether it starts with Windows (sent only by devices that can change it) |
+| `src` | enum (`enum`) | Required | `helper` · `pc` | helper = push-to-talk helper · pc = BlockBridge PC app |
+
+Example:
+
+```json
+{"t":"pttcfg","vk":86,"auto":true,"src":"helper"}
+```
+
+#### `pttset` — BlockBridge server → client
+
+Phases: `ptt`
+
+Push-to-talk device: settings changed in the voice web page. The device applies only allowed values and reports its current settings again with pttcfg.
+
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `vk` | integer (`int`) | Optional | 1–255 | Windows virtual-key code. Allowed keys: A–Z (65–90), 0–9 (48–57), F1–F24 (112–135), numpad 0–9 (96–105), middle mouse button (4), side button 4 (5), side button 5 (6). The device accepts no other values |
+| `auto` | boolean (`bool`) | Optional | — | Start with Windows |
+
+Example:
+
+```json
+{"t":"pttset","vk":86,"auto":false}
+```
+
+#### `ptt` — Client → BlockBridge server
+
+Phases: `ptt`
+
+Push-to-talk key state. on:true when pressed, on:false when released. While held, re-send on:true every pttRefreshMs. The BlockBridge server forwards it to the same player's voice web connections. This connection can neither send nor receive audio frames.
+
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `on` | boolean (`bool`) | Required | — | true = the key is held |
+
+Example:
+
+```json
+{"t":"ptt","on":true}
+```
+
+### Audio
+
+| Item | Value |
+| --- | --- |
+| Sample rate | 16000 Hz |
+| Channels | mono (1) |
+| Encoding | G.711 μ-law |
+| Frame duration | 20 ms (320 samples) |
+| Frame size | 320 bytes |
+
+#### Binary message type 1 — Client → BlockBridge server (323 bytes)
+
+One frame of my voice. Sent only while talking.
+
+| # | Name | Bytes | Description |
+| --- | --- | --- | --- |
+| 1 | `type` | 1 | Always 1 |
+| 2 | `seq` | 2 | Sequence number (unsigned 16-bit, big-endian, wraps 0–65535) |
+| 3 | `audio` | 320 | 320 bytes of μ-law (16 kHz mono, 20 ms) |
+
+#### Binary message type 2 — BlockBridge server → client (326 bytes)
+
+One frame of someone else's voice. Distance, channel and per-person volume are already applied by the BlockBridge server.
+
+| # | Name | Bytes | Description |
+| --- | --- | --- | --- |
+| 1 | `type` | 1 | Always 2 |
+| 2 | `sid` | 2 | Connection number of the speaker (sid from who, big-endian) |
+| 3 | `flags` | 1 | Bit 128 = heard only through a channel; low 7 bits = playback volume (0–127, currently always 127) |
+| 4 | `seq` | 2 | Sequence number set by the speaker (big-endian) |
+| 5 | `audio` | 320 | 320 bytes of μ-law |
+
+### Limits
+
+| Name | Value | Description |
+| --- | --- | --- |
+| `authWaitMs` | 5000 | Time to wait for the first message (auth) after connecting |
+| `nonceTtlMs` | 30000 | Lifetime of the challenge (nonce) — sign must arrive within it (single use) |
+| `signFailMax` | 5 | Signature failures allowed for the same device key (kid) within the window below |
+| `signFailIpMax` | 20 | Signature failures allowed from the same IP within the window below |
+| `signFailWindowMs` | 600000 | Window in which signature failures are counted |
+| `upgradesPerIpPerMin` | 60 | WebSocket connection requests from the same IP (per minute) |
+| `sessionsPerIpPerMin` | 20 | New voice sessions opened from the same IP (per minute) |
+| `firstMsgMaxBytes` | 400 | Maximum size of the auth and sign messages |
+| `textMaxBytes` | 300 | Maximum size of any other text (JSON) message |
+| `cmdPer10s` | 20 | Commands after connecting (role, leave, unlink) per 10 seconds |
+| `pvPerSec` | 12 | Per-person volume changes (pv) per second |
+| `framesPerSec` | 60 | Audio frames sent per second (extra frames are dropped; 50 is normal for 20 ms frames) |
+| `devicesPerPlayer` | 2 | Devices one person (Minecraft account) can connect to one server at the same time (web and mods combined). A third one is refused |
+| `vauthTtlMs` | 120000 | Lifetime of a game-address verification code |
+| `claimTtlMs` | 20000 | Time to wait for the user to approve a Minecraft server seen for the first time |
+| `probeMs` | 3000 | When the same device key connects from another IP, time spent checking whether the earlier connection is still alive |
+| `pingMs` | 25000 | Interval of WebSocket pings sent by the BlockBridge server (no answer = disconnect) |
+| `pttPerPlayer` | 1 | Push-to-talk devices one person (Minecraft account) can register (push-to-talk helper and PC app combined). They are not audio devices, so they do not count toward devicesPerPlayer (2 audio devices). Pairing a new one unregisters the previous one (4416) |
+| `pttPairTtlMs` | 600000 | Lifetime of a push-to-talk pair request (single use). It must be confirmed in the voice web page within this time (including time spent signing in). After that the device connection gets 4412 |
+| `pttReqPerConn` | 10 | Pair requests one voice web connection can check (pttreq, pttpair) |
+| `pttPerSec` | 20 | ptt messages a helper can send per second (extra messages are dropped) |
+| `pttRefreshMs` | 1000 | While the key is held, interval at which the helper re-sends {"t":"ptt","on":true} |
+| `pttStaleMs` | 3000 | If nothing arrives for this long after on, the BlockBridge server and the voice web page treat the key as released (so it never stays stuck on) |
+
+### Close codes
+
+| Code | Name | Meaning | Reconnect |
+| --- | --- | --- | --- |
+| 4400 | `bad` | The first message was invalid (format, fields, or Origin does not match client) | After fixing it |
+| 4401 | `auth-timeout` | auth did not arrive within 5 seconds | Immediately |
+| 4408 | `auth-failed` | Device check failed (wrong signature, expired challenge, unknown device, different public key, device kind differs from registration, or wrong pair request signature). For an unknown device, delete the key and register again | With a new key |
+| 4409 | `replaced` | The same device reconnected from the same IP and replaced this connection | No |
+| 4410 | `server-off` | The Minecraft server shut down | After the server is back |
+| 4412 | `code-expired` | The verification address or push-to-talk pair request expired | Immediately (new code) |
+| 4414 | `busy` | Too many connection requests or signature failures | After a while |
+| 4416 | `unlinked` | This device was unregistered (for push-to-talk devices also when the pairing was removed or the pair request was rejected in the voice web page, or the same person paired a new device) | With a new key |
+| 4417 | `cloned` | The same device key was used from two different IPs at the same time: both were disconnected and the device was unregistered | With a new key, verify again |
+| 4418 | `left` | Left the server voice (back to the list) | Immediately (fresh:true) |
+| 4419 | `too-many-devices` | This account already has 2 devices connected to this server | After disconnecting another device |
+| 4420 | `maintenance` | BlockBridge is under maintenance or temporarily closed | After maintenance ends |
+| 4426 | `version` | Unsupported protocol version | After updating the client |
+
+### HTTP rejections (WebSocket handshake)
+
+| Status | Meaning |
+| --- | --- |
+| 403 | Origin is not the voice web address (another site in a browser). Connections without Origin (mods) are allowed |
+| 404 | The path is not /voice/v1/ws |
+| 429 | Connection requests from the same IP exceeded the per-minute limit |

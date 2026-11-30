@@ -1,9 +1,16 @@
-# 블록브릿지 음성 공개 API · BlockBridge voice public API
+# BlockBridge voice public API
 
-마인크래프트 모드에서 블록브릿지 음성 채팅에 붙을 때 쓰는 공개 규격이에요. 버전마다 폴더가 있고, 폴더마다 사람이 읽는 문서(README.md)와 AI 스킬 파일(SKILL.md)이 있어요.
+**English** · [한국어](README.ko.md)
 
-The public protocol for Minecraft mods that connect to BlockBridge voice chat. Each version has its own folder with a human-readable document (README.md, Korean) and an AI skill file (SKILL.md).
+The public protocol for Minecraft (Java Edition) mods and programs that connect to BlockBridge voice chat. Each version has its own folder with:
 
-- [v1](v1/)
+- `README.md` (English) and `README.ko.md` (Korean): the document for developers
+- `SKILL.md` (English) and `SKILL.ko.md` (Korean): the AI skill file
+- `CHANGELOG.md` and `CHANGELOG.ko.md`: changes
+- `examples/`: runnable minimal examples (Node.js, Python)
 
-이 폴더의 문서는 CC BY 4.0 이에요. · Documents in this folder are licensed under CC BY 4.0.
+| Version | Path | Status |
+| --- | --- | --- |
+| [v1](v1/) | `/voice/v1/ws` | Current |
+
+Documents in this folder are licensed under CC BY 4.0; the example programs in `*/examples/` under MIT. See [LICENSE](../LICENSE).
