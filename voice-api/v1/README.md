@@ -370,6 +370,7 @@ Every text message is JSON, and `t` tells the type. Unknown types, fields and va
 | `role` | Client → BlockBridge server | `live` | Role of this device. Two devices of the same person never share a role (the device that sets it last wins). |
 | `role` | BlockBridge server → client | `live` | Another device took a role, so this device's role changed. |
 | `leave` | Client → BlockBridge server | `live` | Leave the server voice and go back to the list (closes with 4418; authentication is kept). Reconnect with fresh:true. |
+| `hud` | Client → BlockBridge server | `live` | Whether to show the in-game microphone indicator (mic HUD) and where. The BlockBridge server does not store it; it keeps it in memory only and passes it to the Minecraft server plugin. Send it again on every connection. |
 | `unlink` | Client → BlockBridge server | `idle` `claim` `live` `ptt` | Unregister this device (closes with 4416). The client deletes its private key too. A push-to-talk device also uses this to remove its own pairing. |
 | `pttlink` | BlockBridge server → client | `live` | Voice web page: state and settings of this player's push-to-talk device. Sent on joining a Minecraft server's voice and whenever it changes. |
 | `pttreq` | Client → BlockBridge server | `idle` `live` | Voice web page only (after authentication): asks whether the pair request received via ?ptt= in the URL is still valid. Bound to the first player who asks (other players cannot check it). Up to pttReqPerConn times per connection. |
@@ -854,6 +855,23 @@ Example:
 
 ```json
 {"t":"leave"}
+```
+
+### `hud` — Client → BlockBridge server
+
+Phases: `live`
+
+Whether to show the in-game microphone indicator (mic HUD) and where. The BlockBridge server does not store it; it keeps it in memory only and passes it to the Minecraft server plugin. Send it again on every connection.
+
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `show` | boolean (`bool`) | Required | — | true show · false hide |
+| `pos` | enum (`enum`) | Required | `tl` · `tr` · `bl` · `br` · `tc` | Position: tl top left · tr top right · bl bottom left · br bottom right · tc top center (where shaders cannot run, it always stays at the boss bar) |
+
+Example:
+
+```json
+{"t":"hud","show":true,"pos":"tr"}
 ```
 
 ### `unlink` — Client → BlockBridge server
