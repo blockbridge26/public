@@ -5,6 +5,10 @@ This repository uses two licenses, by folder.
 - voice-api/*/examples/ : MIT License (below)
 - resourcepack/         : MIT License (below)
 - shaders/              : MIT License (below)
+- plugin/BlockBridge.jar: not covered by the licenses below. Free for anyone to
+                          download and use; source not published. Open-source
+                          parts inside it keep their own licenses (see
+                          plugin/README.md). Documents in plugin/: CC BY 4.0
 - Documents at the top level (README.md, README.ko.md, SECURITY.md, SECURITY.ko.md)
   and this LICENSE file: CC BY 4.0
 

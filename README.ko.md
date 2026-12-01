@@ -22,6 +22,7 @@
 | [voice-api/](voice-api/) | 음성 공개 API: 버전별 문서, AI 스킬 파일, 변경 기록, 돌려 볼 수 있는 예제. 지금 버전: [v1](voice-api/v1/) | CC BY 4.0 (예제: MIT) |
 | [resourcepack/](resourcepack/) | 리소스팩 기본 파일 (준비 중) | MIT |
 | [shaders/](shaders/) | 셰이더 기본 파일 (준비 중) | MIT |
+| [plugin/](plugin/) | 블록브릿지 서버 플러그인(BlockBridge.jar)과 SHA-256 값 — 누구나 무료, 소스 비공개 | 무료 사용 (plugin/README.ko.md 참고) |
 
 음성 API 는 이 순서로 읽어 보세요.
 
@@ -44,6 +45,7 @@
 
 - 문서(voice-api/ 의 문서와 이 안내 글): [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.ko). 출처(블록브릿지)를 밝히면 상업적 이용을 포함해 공유·변경할 수 있어요.
 - 코드(voice-api/*/examples/ 의 예제 프로그램, 리소스팩·셰이더 기본 파일): MIT. 저작권 고지를 남기면 공개·비공개 상관없이 내 모드와 프로그램에 쓸 수 있어요.
+- 플러그인(plugin/BlockBridge.jar): 누구나 무료로 내려받아 쓸 수 있고, 오픈 소스는 아니에요. 안에 든 오픈 소스는 각자의 라이선스를 따라요(plugin/README.ko.md 참고).
 - 전문은 [LICENSE](LICENSE) 에 있어요.
 
 ## 면책
