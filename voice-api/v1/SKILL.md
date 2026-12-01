@@ -798,7 +798,7 @@ Result of the pair request check. ok:false does not distinguish missing, expired
 | Field | Type | Required | Constraints | Description |
 | --- | --- | --- | --- | --- |
 | `ok` | boolean (`bool`) | Required | — | Whether the request can be confirmed |
-| `near` | boolean (`bool`) | Required | — | true = the device and this page came from the same internet connection (same public IP; /64 for IPv6). false = unknown (IPv4 and IPv6 mixed). If both are the same family but differ, ok is false |
+| `near` | boolean (`bool`) | Required | — | true = the device and this page came from the same internet connection (same public IP; /64 for IPv6). Always true when ok is true (only requests confirmed to come from the same connection are found). If they differ, or IPv4 and IPv6 are mixed and cannot be confirmed, ok is false |
 | `src` | enum (`enum`) | Optional | `helper` · `pc` | Kind of the requesting device (when ok) |
 
 Example:
