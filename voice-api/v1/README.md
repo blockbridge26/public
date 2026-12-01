@@ -371,6 +371,7 @@ Every text message is JSON, and `t` tells the type. Unknown types, fields and va
 | `role` | BlockBridge server → client | `live` | Another device took a role, so this device's role changed. |
 | `leave` | Client → BlockBridge server | `live` | Leave the server voice and go back to the list (closes with 4418; authentication is kept). Reconnect with fresh:true. |
 | `hud` | Client → BlockBridge server | `live` | Whether to show the in-game microphone indicator (mic HUD) and where. The BlockBridge server does not store it; it keeps it in memory only and passes it to the Minecraft server plugin. Send it again on every connection. |
+| `lvl` | Client → BlockBridge server | `live` | Microphone input level step (the bar meter in the in-game microphone indicator). Send it only when it changes (never repeat the same value), up to about 4 times per second. Only the device with the speaking role is used. The BlockBridge server does not store or log it; it only passes it in memory to the Minecraft server plugin. Send 0 when the microphone is off or unavailable. |
 | `unlink` | Client → BlockBridge server | `idle` `claim` `live` `ptt` | Unregister this device (closes with 4416). The client deletes its private key too. A push-to-talk device also uses this to remove its own pairing. |
 | `pttlink` | BlockBridge server → client | `live` | Voice web page: state and settings of this player's push-to-talk device. Sent on joining a Minecraft server's voice and whenever it changes. |
 | `pttreq` | Client → BlockBridge server | `idle` `live` | Voice web page only (after authentication): asks whether the pair request received via ?ptt= in the URL is still valid. Bound to the first player who asks (other players cannot check it). Up to pttReqPerConn times per connection. |
@@ -874,6 +875,22 @@ Example:
 {"t":"hud","show":true,"pos":"tr"}
 ```
 
+### `lvl` — Client → BlockBridge server
+
+Phases: `live`
+
+Microphone input level step (the bar meter in the in-game microphone indicator). Send it only when it changes (never repeat the same value), up to about 4 times per second. Only the device with the speaking role is used. The BlockBridge server does not store or log it; it only passes it in memory to the Minecraft server plugin. Send 0 when the microphone is off or unavailable.
+
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `v` | integer (`int`) | Required | 0–8 | Step: 0 silent to 8 loudest |
+
+Example:
+
+```json
+{"t":"lvl","v":5}
+```
+
 ### `unlink` — Client → BlockBridge server
 
 Phases: `idle` `claim` `live` `ptt`
@@ -1233,6 +1250,7 @@ Refused connections get an HTTP status; failures after connecting get a WebSocke
 | `textMaxBytes` | 300 | Maximum size of any other text (JSON) message |
 | `cmdPer10s` | 20 | Commands after connecting (role, leave, unlink) per 10 seconds |
 | `pvPerSec` | 12 | Per-person volume changes (pv) per second |
+| `lvlPerSec` | 6 | Microphone input meter level messages (lvl) per second (extra ones are dropped; about 4 per second, only on change, is normal) |
 | `framesPerSec` | 60 | Audio frames sent per second (extra frames are dropped; 50 is normal for 20 ms frames) |
 | `devicesPerPlayer` | 2 | Devices one person (Minecraft account) can connect to one server at the same time (web and mods combined). A third one is refused |
 | `vauthTtlMs` | 120000 | Lifetime of a game-address verification code |
