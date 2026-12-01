@@ -568,11 +568,12 @@ ws.onclose = (event) => {
 | `hear` | 목록 (`array`) | 필수 | 최대 20개 / 항목 채널 이름 | 듣는 채널 |
 | `room` | 글 (`string`) | 필수 | 최대 24자 | 채널 안 사람끼리만 들리는 채널(없으면 빈 글) |
 | `range` | 정수 (`int`) | 필수 | 0~128 | 서버 기본 거리(블록) |
+| `earphones` | 참/거짓 (`bool`) | 필수 | — | 서버 주인이 '이어폰 필수'를 켰는가. true 면 클라이언트는 연결할 때마다 이어폰을 꼈는지 사용자에게 확인받은 뒤에 마이크 소리를 보낸다(확인 전에도 듣기는 된다, 확인 결과는 저장하지 않는다) |
 
 예시:
 
 ```json
-{"t":"me","online":true,"name":"Steve","kind":"mod","role":"both","speak":true,"listen":true,"why":"","cast":[],"hear":["team"],"room":"","range":48}
+{"t":"me","online":true,"name":"Steve","kind":"mod","role":"both","speak":true,"listen":true,"why":"","cast":[],"hear":["team"],"room":"","range":48,"earphones":false}
 ```
 
 #### `who` — 블록브릿지 서버 → 클라이언트

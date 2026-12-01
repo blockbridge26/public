@@ -8,6 +8,12 @@ Notable changes to Voice API v1, newest first. Until the official launch, v1 may
 | --- | --- | --- |
 | v1 | 2026-11-29 | `/voice/v1/ws` |
 
+## 2026-12-01
+
+### Added
+
+- `me` has a new required field `earphones` (bool): the Minecraft server owner turned on "earphones required". When it is `true`, ask the user to confirm they are wearing earphones on every connection before sending microphone audio. Listening works before confirming. Do not store the answer.
+
 ## 2026-11-30
 
 ### Documentation

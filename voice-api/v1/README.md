@@ -721,11 +721,12 @@ My state (only when it changes).
 | `hear` | array (`array`) | Required | max 20 items / items: channel name | Channels I listen to |
 | `room` | string (`string`) | Required | max 24 chars | Channel audible only among people in it (empty string if none) |
 | `range` | integer (`int`) | Required | 0–128 | Server default distance (blocks) |
+| `earphones` | boolean (`bool`) | Required | — | Whether the server owner turned on "earphones required". If true, the client asks the user to confirm they are wearing earphones on every connection before sending microphone audio (listening works before confirming; the answer is not stored) |
 
 Example:
 
 ```json
-{"t":"me","online":true,"name":"Steve","kind":"mod","role":"both","speak":true,"listen":true,"why":"","cast":[],"hear":["team"],"room":"","range":48}
+{"t":"me","online":true,"name":"Steve","kind":"mod","role":"both","speak":true,"listen":true,"why":"","cast":[],"hear":["team"],"room":"","range":48,"earphones":false}
 ```
 
 ### `who` — BlockBridge server → client
