@@ -198,6 +198,7 @@ ws.onclose = (event) => {
 | `vauthoff` | BlockBridge server → client | `unverified` | Game-address verification is unavailable right now (try again later). |
 | `vauth` | BlockBridge server → client | `unverified` | Verification address. When the user joins this address (host) in Minecraft, the BlockBridge server checks the account with Mojang's session check (hasJoined). Closes with 4412 when it expires. |
 | `vseen` | BlockBridge server → client | `unverified` | First join received: joining the same address once more completes the check (two joins, to prevent fraud). |
+| `msdone` | Client → BlockBridge server | `unverified` | Sends the one-time proof that the web window used for the Microsoft-account check (the BlockBridge web address) handed to this page via postMessage. If it matches, verified follows; if not, there is no reply (up to 10 times per connection). Only the BlockBridge web page can create the proof, so external clients have no use for it. |
 | `verified` | BlockBridge server → client | `unverified` | Account check complete. This device key is now registered to that account (UUID) (only for this connection if remember:false). |
 | `acct` | BlockBridge server → client | `idle` | Authenticated account. servers follows. |
 | `servers` | BlockBridge server → client | `idle` `claim` | Minecraft servers the plugin reports this account is currently on. Sent when it changes and every 5 seconds. |
@@ -384,6 +385,22 @@ Example:
 
 ```json
 {"t":"vseen","ttl":104}
+```
+
+#### `msdone` — Client → BlockBridge server
+
+Phases: `unverified`
+
+Sends the one-time proof that the web window used for the Microsoft-account check (the BlockBridge web address) handed to this page via postMessage. If it matches, verified follows; if not, there is no reply (up to 10 times per connection). Only the BlockBridge web page can create the proof, so external clients have no use for it.
+
+| Field | Type | Required | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `r` | string (`string`) | Required | max 43 chars / pattern `^[A-Za-z0-9_-]{43}$` | One-time proof (43 base64url characters) |
+
+Example:
+
+```json
+{"t":"msdone","r":"q8xY2mN0pL4tR7vW1zA3cE5gI9kO6sU-bD_fH2jK4lM"}
 ```
 
 #### `verified` — BlockBridge server → client

@@ -8,6 +8,12 @@ Notable changes to Voice API v1, newest first. Until the official launch, v1 may
 | --- | --- | --- |
 | v1 | 2026-11-29 | `/voice/v1/ws` |
 
+## 2026-12-02
+
+### Added
+
+- `msdone` (client → BlockBridge server, unverified phase): the BlockBridge voice web page can now finish account verification with a Microsoft account instead of joining the game address twice. Only the BlockBridge web page can create the one-time proof it carries, so other clients do not need it. Nothing else changed.
+
 ## 2026-12-01
 
 ### Added
