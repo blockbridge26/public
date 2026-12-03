@@ -347,6 +347,7 @@ Every text message is JSON, and `t` tells the type. Unknown types, fields and va
 | `sign` | Client → BlockBridge server | `sign` | Challenge signature. A known device is verified with its registered public key; a new device with the public key sent here (which also proves possession of that key). |
 | `keyok` | BlockBridge server → client | `unverified` | The new device key was accepted. Next, send the game nickname with vauth to get a verification address. |
 | `vauth` | Client → BlockBridge server | `unverified` | Sends the game nickname and receives a one-time verification address (sending again invalidates the previous code; up to 10 times per connection). |
+| `msauth` | Client → BlockBridge server | `unverified` | Gets a one-time code for the Microsoft-account check only, without a nickname (the reply is vauth with an empty nick). This code cannot be completed by joining the game, only by msdone, and the name comes from the checked Microsoft account. If the Microsoft-account check is off, vauthoff follows. Up to 10 times per connection together with vauth. |
 | `nickbad` | BlockBridge server → client | `unverified` | The nickname format is wrong. |
 | `vauthoff` | BlockBridge server → client | `unverified` | Game-address verification is unavailable right now (try again later). |
 | `vauth` | BlockBridge server → client | `unverified` | Verification address. When the user joins this address (host) in Minecraft, the BlockBridge server checks the account with Mojang's session check (hasJoined). Closes with 4412 when it expires. |
@@ -477,6 +478,20 @@ Example:
 {"t":"vauth","nick":"Steve"}
 ```
 
+### `msauth` — Client → BlockBridge server
+
+Phases: `unverified`
+
+Gets a one-time code for the Microsoft-account check only, without a nickname (the reply is vauth with an empty nick). This code cannot be completed by joining the game, only by msdone, and the name comes from the checked Microsoft account. If the Microsoft-account check is off, vauthoff follows. Up to 10 times per connection together with vauth.
+
+No fields
+
+Example:
+
+```json
+{"t":"msauth"}
+```
+
 ### `nickbad` — BlockBridge server → client
 
 Phases: `unverified`
@@ -516,7 +531,7 @@ Verification address. When the user joins this address (host) in Minecraft, the 
 | `code` | string (`string`) | Required | max 6 chars | 6 digits |
 | `host` | string (`string`) | Required | max 80 chars | Address to join, v######.\<domain> |
 | `ttl` | integer (`int`) | Required | 1–3600 | Remaining lifetime (seconds) |
-| `nick` | string (`string`) | Required | max 16 chars | Nickname the code is bound to |
+| `nick` | string (`string`) | Required | max 16 chars | Nickname the code is bound to (empty for a code from msauth) |
 
 Example:
 

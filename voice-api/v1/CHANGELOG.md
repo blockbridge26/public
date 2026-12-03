@@ -8,6 +8,12 @@ Notable changes to Voice API v1, newest first. Until the official launch, v1 may
 | --- | --- | --- |
 | v1 | 2026-11-29 | `/voice/v1/ws` |
 
+## 2026-12-03
+
+### Added
+
+- `msauth` (client → BlockBridge server, before authentication): gets a one-time code for the Microsoft-account check only, without a nickname. The reply is `vauth` with an empty `nick`. This code cannot be completed by joining the game, only by `msdone`. If the Microsoft-account check is off, `vauthoff` follows. Nothing else changed.
+
 ## 2026-12-02
 
 ### Added
