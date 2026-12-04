@@ -22,6 +22,7 @@ Everything in this repository is generated automatically from the BlockBridge so
 | [voice-api/](voice-api/) | Voice public API: per-version documentation, AI skill file, changelog and runnable examples. Current version: [v1](voice-api/v1/) | CC BY 4.0 (examples: MIT) |
 | [resourcepack/](resourcepack/) | Default resource pack files (coming soon) | MIT |
 | [shaders/](shaders/) | Default shader files (coming soon) | MIT |
+| [plugin/](plugin/) | The BlockBridge server plugin (BlockBridge.jar) and its SHA-256 — free for anyone, source not published | Free to use (see plugin/README.md) |
 
 For the voice API, read in this order:
 
@@ -44,6 +45,7 @@ Please report vulnerabilities privately, not in public issues. See [SECURITY.md]
 
 - Documentation (voice-api/ documents and this README): [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). You may share and adapt it, including commercially, with attribution to BlockBridge.
 - Code (example programs in voice-api/*/examples/, resource pack and shader default files): MIT. You may use it in your own mods and programs, open or closed source, keeping the copyright notice.
+- Plugin (plugin/BlockBridge.jar): free for anyone to download and use; it is not open source. The open-source parts inside it keep their own licenses (see plugin/README.md).
 - The full text is in [LICENSE](LICENSE).
 
 ## Disclaimer
