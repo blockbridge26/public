@@ -18,7 +18,7 @@
 | [BlockBridge.jar](BlockBridge.jar) | 플러그인 파일. Paper·Purpur·Folia 서버의 `plugins` 폴더에 넣어요 |
 | [BlockBridge.jar.sha256](BlockBridge.jar.sha256) | 파일 확인용 SHA-256 값 |
 
-SHA-256: `6a6a1f4578987bbe609b8d42e7837e6ad177a2b29a844ca13cbfe70849a778cf`
+SHA-256: `6e84286fda5f02746b1eddf7c5096761bf1e61bf581395d1eafd3ceb13972cd2`
 
 내려받은 파일이 같은지 확인하는 법:
 
