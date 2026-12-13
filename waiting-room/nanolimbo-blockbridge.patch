@@ -1,5 +1,5 @@
 diff --git a/src/main/java/ua/nanit/limbo/connection/ClientConnection.java b/src/main/java/ua/nanit/limbo/connection/ClientConnection.java
-index 38c9037..312b036 100644
+index 38c9037..1ea1971 100644
 --- a/src/main/java/ua/nanit/limbo/connection/ClientConnection.java
 +++ b/src/main/java/ua/nanit/limbo/connection/ClientConnection.java
 @@ -13,6 +13,9 @@
@@ -20,7 +20,7 @@ index 38c9037..312b036 100644
  import ua.nanit.limbo.protocol.packets.play.PacketDisconnect;
  import ua.nanit.limbo.protocol.packets.play.PacketKeepAlive;
  import ua.nanit.limbo.protocol.registry.State;
-@@ -69,6 +73,23 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+@@ -69,6 +73,27 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
  
      @Setter
      private int velocityLoginMessageId = -1;
@@ -36,6 +36,10 @@ index 38c9037..312b036 100644
 +    private int bbConnId; // BlockBridge: the app's connection number, echoed in BB_LIMBO_AUTH
 +    @Getter @Setter
 +    private byte[] verifyToken; // BlockBridge: sent in the encryption request, null when no check is pending
++    @Getter @Setter
++    private boolean verified; // BlockBridge: Mojang confirmed this name is the player's premium account (memory only)
++    @Getter @Setter
++    private PlayerPublicKey playerKey; // BlockBridge: 1.19-1.19.2 profile key from login start, to check the signed encryption response (memory only)
 +    private State encoderState; // 블록브릿지: 보내는 패킷 단계(로그인 성공 직후엔 state 보다 먼저 설정 단계로 바뀐다)
 +    @Getter
 +    private boolean dataWait; // BlockBridge: logged in, but this version's registry data is not on this PC yet (the app is making it)
@@ -44,14 +48,17 @@ index 38c9037..312b036 100644
      private boolean knownPacksReceived;
  
      public ClientConnection(@NonNull Channel channel,
-@@ -150,9 +171,29 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+@@ -148,11 +173,30 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+             return;
+         }
  
-         ClientConnection oldConnection = this.server.getConnections().addConnection(this);
-         if (oldConnection != null) {
+-        ClientConnection oldConnection = this.server.getConnections().addConnection(this);
+-        if (oldConnection != null) {
 -            oldConnection.disconnect(Component.text("You logged in from another location", NamedTextColor.RED));
-+            oldConnection.disconnect(Component.text("다른 곳에서 같은 닉네임으로 대기실에 들어왔어요", NamedTextColor.RED)); // 블록브릿지: 한국어 안내
-+        }
-+
++        if (!join()) {
++            return;
+         }
+ 
 +        if (!server.getDimensionRegistry().hasData(clientVersion)) {
 +            // BlockBridge: this version's data is made on this PC on first use. Wait in the login stage (place in the queue is kept)
 +            this.dataWait = true;
@@ -66,16 +73,16 @@ index 38c9037..312b036 100644
 +    public void resumeAfterData() {
 +        if (!dataWait || !isConnected() || !state.equals(State.LOGIN) || !server.getDimensionRegistry().hasData(clientVersion)) {
 +            return;
-         }
++        }
 +        this.dataWait = false;
 +        finishLogin();
 +    }
- 
++
 +    private void finishLogin() {
          sendPacket(PacketSnapshots.PACKET_LOGIN_SUCCESS);
  
          // Preparing for configuration mode
-@@ -164,6 +205,43 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+@@ -164,6 +208,73 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
          spawnPlayer();
      }
  
@@ -100,11 +107,41 @@ index 38c9037..312b036 100644
 +        if (!isConnected()) {
 +            return;
 +        }
-+        ClientConnection oldConnection = this.server.getConnections().addConnection(this);
-+        if (oldConnection != null) {
-+            oldConnection.disconnect(Component.text("다른 곳에서 같은 닉네임으로 대기실에 들어왔어요", NamedTextColor.RED));
++        if (!join()) {
++            return;
 +        }
 +        sendLoginHoldPing();
++    }
++
++    /**
++     * BlockBridge: adds this connection to the waiting list. With a premium login check on (onlineAuth), only a verified
++     * connection may push out an earlier one under the same name; an unverified one is turned away instead, so nobody can knock
++     * a waiting player out (and take over their place) just by using their name. Without the check, the same name replaces the
++     * earlier connection as before (offline-mode servers trust names anyway). Returns false if this connection was turned away.
++     */
++    private boolean join() {
++        String key = ua.nanit.limbo.server.QueueControl.keyOf(this);
++        if (onlineAuth && !verified) {
++            for (ClientConnection other : server.getConnections().getAllConnections()) {
++                if (other != this && ua.nanit.limbo.server.QueueControl.keyOf(other).equals(key)) {
++                    disconnect(Component.text("같은 이름으로 이미 기다리고 있어요", NamedTextColor.RED));
++                    return false;
++                }
++            }
++        }
++        ClientConnection oldConnection = this.server.getConnections().addConnection(this);
++        if (oldConnection != null && oldConnection != this) {
++            oldConnection.disconnect(Component.text("다른 곳에서 같은 닉네임으로 대기실에 들어왔어요", NamedTextColor.RED)); // 블록브릿지: 한국어 안내
++        }
++        return true;
++    }
++
++    /** BlockBridge: the app could not make this version's data (or the Minecraft server does not take this version): tell and close. */
++    public void refuseData(Component reason) {
++        if (dataWait && isConnected()) {
++            dataWait = false;
++            disconnect(reason);
++        }
 +    }
 +
 +    private void sendLoginHoldPing() {
@@ -119,7 +156,7 @@ index 38c9037..312b036 100644
      public void spawnPlayer() {
          updateState(State.PLAY);
  
-@@ -288,7 +366,8 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+@@ -288,7 +399,8 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
          }
  
          Packet packet;
@@ -129,7 +166,7 @@ index 38c9037..312b036 100644
              PacketLoginDisconnect packetLoginDisconnect = new PacketLoginDisconnect();
              packetLoginDisconnect.setReason(reason);
              packet = packetLoginDisconnect;
-@@ -314,6 +393,10 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+@@ -314,6 +426,10 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
      }
  
      public void sendKeepAlive() {
@@ -140,7 +177,7 @@ index 38c9037..312b036 100644
          if (state.equals(State.PLAY)) {
              PacketKeepAlive keepAlive = new PacketKeepAlive();
              keepAlive.setId(ThreadLocalRandom.current().nextLong());
-@@ -345,11 +428,13 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+@@ -345,11 +461,13 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
  
      public void updateState(@NonNull State state) {
          this.state = state;
@@ -155,7 +192,7 @@ index 38c9037..312b036 100644
      }
  
 diff --git a/src/main/java/ua/nanit/limbo/connection/PacketHandler.java b/src/main/java/ua/nanit/limbo/connection/PacketHandler.java
-index ac56783..a996eae 100644
+index ac56783..337f14d 100644
 --- a/src/main/java/ua/nanit/limbo/connection/PacketHandler.java
 +++ b/src/main/java/ua/nanit/limbo/connection/PacketHandler.java
 @@ -13,6 +13,9 @@
@@ -226,11 +263,21 @@ index ac56783..a996eae 100644
                  }
  
                  if (this.server.getConfig().getInfoForwarding().isLegacy()) {
-@@ -126,6 +147,12 @@ public class PacketHandler {
+@@ -126,6 +147,22 @@ public class PacketHandler {
          if (conn.getUsername() != null) {
              return;
          }
 +        if (conn.getHeldProtocol() != 0) {
++            // BlockBridge: a version newer than this waiting room cannot do the premium check (its login packets may have changed),
++            // so it waits unverified: no priority, and it may not take a name that is already waiting (join()).
++            if (conn.isVerifiedOnly()) {
++                conn.disconnect(SAME_NAME_WAITING);
++                return;
++            }
++            if (conn.isOnlineAuth() && QueueControl.isEnabled()) {
++                System.out.println("BB_LIMBO_UNVERIFIABLE " + conn.getHeldProtocol()); // the app notes it (no name)
++                System.out.flush();
++            }
 +            conn.getGameProfile().setUsername(packet.getUsername());
 +            conn.getGameProfile().setUuid(UUIDUtils.getOfflineModeUuid(packet.getUsername()));
 +            conn.startLoginHold();
@@ -239,11 +286,12 @@ index ac56783..a996eae 100644
          if (server.getConfig().getMaxPlayers() > 0 &&
                  server.getConnections().getCount() >= server.getConfig().getMaxPlayers()) {
              conn.disconnect(Component.text("Too many players connected", NamedTextColor.RED));
-@@ -157,9 +184,87 @@ public class PacketHandler {
+@@ -157,9 +194,101 @@ public class PacketHandler {
              }
          }
  
 +        if (conn.isOnlineAuth() && !server.getConfig().getInfoForwarding().isModern()) {
++            conn.setPlayerKey(packet.getPlayerPublicKey());
 +            // BlockBridge: premium login check (same on every version). The result goes to the app as BB_LIMBO_AUTH; the relay
 +            // gives queue priority (OP / priority list) only to verified players.
 +            byte[] token = new byte[4];
@@ -258,6 +306,7 @@ index ac56783..a996eae 100644
  
 +    private static final Component SAME_NAME_WAITING = Component.text("같은 이름으로 이미 기다리고 있어요", NamedTextColor.RED);
 +    private static final Component REPLACED_BY_VERIFIED = Component.text("같은 이름의 정품 계정이 들어와서 대기에서 빠졌어요", NamedTextColor.RED);
++    private static final Component AUTH_BUSY = Component.text("지금 접속하는 사람이 많아요. 잠시 후 다시 접속해 주세요", NamedTextColor.RED);
 +    private static final Component AUTH_FAILED = Component.text("정품 로그인을 확인하지 못했어요. 마인크래프트를 다시 켜고 접속해 주세요.", NamedTextColor.RED);
 +
 +    public void handle(@NonNull ClientConnection conn, @NonNull PacketBbHello packet) {
@@ -280,15 +329,26 @@ index ac56783..a996eae 100644
 +            if (secret.length != 16) {
 +                throw new GeneralSecurityException("shared secret length");
 +            }
-+            if (packet.getVerifyToken() != null && !MessageDigest.isEqual(token, SessionAuth.decrypt(packet.getVerifyToken()))) {
-+                throw new GeneralSecurityException("verify token");
++            if (packet.getVerifyToken() != null) {
++                if (!MessageDigest.isEqual(token, SessionAuth.decrypt(packet.getVerifyToken()))) {
++                    throw new GeneralSecurityException("verify token");
++                }
++            } else if (conn.getPlayerKey() == null
++                    || !SessionAuth.isTokenSignatureValid(conn.getPlayerKey().key(), token, packet.getSalt(), packet.getSignature())) {
++                // 1.19-1.19.2 signed form: the token must be signed with the profile key the client sent in login start (as vanilla)
++                throw new GeneralSecurityException("verify token signature");
 +            }
 +            conn.enableEncryption(secret);
 +        } catch (GeneralSecurityException e) {
 +            conn.disconnect(AUTH_FAILED);
 +            return;
 +        }
-+        SessionAuth.hasJoined(name, SessionAuth.serverHash(secret)).thenAccept((o) -> conn.getChannel().eventLoop().execute(() -> {
++        conn.setPlayerKey(null);
++        if (!SessionAuth.tryStart()) {
++            conn.disconnect(AUTH_BUSY); // too many checks at once or in the last minute: protect the session server limit
++            return;
++        }
++        SessionAuth.hasJoined(name, SessionAuth.serverHash(secret)).whenComplete((o, e) -> SessionAuth.finish()).thenAccept((o) -> conn.getChannel().eventLoop().execute(() -> {
 +            if (!conn.isConnected()) {
 +                return;
 +            }
@@ -300,6 +360,7 @@ index ac56783..a996eae 100644
 +                        return;
 +                    }
 +                    conn.getGameProfile().setUuid(o.uuid()); // memory only, for this connection
++                    conn.setVerified(true);
 +                    // A verified player takes over the name: anyone else waiting here under it (unverified) is moved out
 +                    String key = QueueControl.keyOf(conn);
 +                    for (ClientConnection other : List.copyOf(server.getConnections().getAllConnections())) {
@@ -587,10 +648,10 @@ index 0000000..743abfd
 +}
 diff --git a/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketEncryptionResponse.java b/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketEncryptionResponse.java
 new file mode 100644
-index 0000000..328434b
+index 0000000..2e8205a
 --- /dev/null
 +++ b/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketEncryptionResponse.java
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,79 @@
 +/*
 + * BlockBridge addition to NanoLimbo (2026-12), for the BlockBridge waiting room.
 + *
@@ -631,6 +692,8 @@ index 0000000..328434b
 +    private static final int MAX = 512;
 +    private byte[] sharedSecret;
 +    private byte[] verifyToken; // null for the signature form (1.19-1.19.2)
++    private long salt; // signature form only
++    private byte[] signature; // signature form only
 +
 +    @Override
 +    public void decode(@NonNull ByteMessage msg, @NonNull Version version) {
@@ -641,8 +704,8 @@ index 0000000..328434b
 +        }
 +        this.sharedSecret = msg.readArray(MAX);
 +        if (version.fromTo(Version.V1_19, Version.V1_19_1) && !msg.readBoolean()) {
-+            msg.readLong(); // salt
-+            msg.readArray(MAX); // signature
++            this.salt = msg.readLong();
++            this.signature = msg.readArray(MAX);
 +            return;
 +        }
 +        this.verifyToken = msg.readArray(MAX);
@@ -1140,7 +1203,7 @@ index ff88114..d68f390 100644
      private static final Map<Integer, Version> VERSION_MAP;
      private static final Version MAX;
 diff --git a/src/main/java/ua/nanit/limbo/server/LimboServer.java b/src/main/java/ua/nanit/limbo/server/LimboServer.java
-index 75a93f7..7b2102f 100644
+index 75a93f7..e25dfd4 100644
 --- a/src/main/java/ua/nanit/limbo/server/LimboServer.java
 +++ b/src/main/java/ua/nanit/limbo/server/LimboServer.java
 @@ -13,6 +13,9 @@
@@ -1192,7 +1255,7 @@ index 75a93f7..7b2102f 100644
          TransportType transportType = config.getTransportType();
          if (!transportType.isAvailable()) {
              Log.debug("Transport type " + transportType.name() + " is not available! Using NIO.");
-@@ -94,14 +108,40 @@ public final class LimboServer {
+@@ -94,14 +108,53 @@ public final class LimboServer {
          bossGroup = new MultiThreadIoEventLoopGroup(config.getBossGroupSize(), ioHandlerFactory);
          workerGroup = new MultiThreadIoEventLoopGroup(config.getWorkerGroupSize(), ioHandlerFactory);
  
@@ -1215,7 +1278,7 @@ index 75a93f7..7b2102f 100644
 +        if (g == null || !QueueControl.isEnabled()) {
 +            return;
 +        }
-+        System.out.println("BB_LIMBO_NEED_DATA " + g.id() + " " + g.mojangId() + " " + g.source());
++        System.out.println("BB_LIMBO_NEED_DATA " + g.id() + " " + g.mojangId() + " " + g.source() + " " + version.getProtocolNumber());
 +        System.out.flush();
 +    }
 +
@@ -1232,15 +1295,28 @@ index 75a93f7..7b2102f 100644
 +                c.getChannel().eventLoop().execute(c::resumeAfterData);
 +            }
 +        }
++    }
++
++    /** BlockBridge: the app will not make this group (failed, or the Minecraft server does not take this version): close its held players. */
++    public void onDataRefused(String groupId, boolean isVersion) {
++        net.kyori.adventure.text.Component reason = net.kyori.adventure.text.Component.text(isVersion
++                ? "이 마인크래프트 서버는 지금 쓰신 버전으로 들어올 수 없어요"
++                : "이 버전으로 기다릴 준비를 하지 못했어요. 잠시 후 다시 접속해 주세요", net.kyori.adventure.text.format.NamedTextColor.RED);
++        for (ClientConnection c : java.util.List.copyOf(connections.getAllConnections())) {
++            DimensionRegistry.Group g = DimensionRegistry.groupOf(c.getClientVersion());
++            if (c.isDataWait() && g != null && g.id().equals(groupId)) {
++                c.getChannel().eventLoop().execute(() -> c.refuseData(reason));
++            }
++        }
      }
  
      private void broadcastKeepAlive() {
 diff --git a/src/main/java/ua/nanit/limbo/server/QueueControl.java b/src/main/java/ua/nanit/limbo/server/QueueControl.java
 new file mode 100644
-index 0000000..aa3b6b9
+index 0000000..cfe4571
 --- /dev/null
 +++ b/src/main/java/ua/nanit/limbo/server/QueueControl.java
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,131 @@
 +/*
 + * BlockBridge addition to NanoLimbo (2026-12), for the BlockBridge waiting room.
 + *
@@ -1286,6 +1362,8 @@ index 0000000..aa3b6b9
 + *   POS  <키> <순번> <전체> <게이지 0~1>   액션바 순번(1.8+, 1.7 은 채팅) + 보스바 게이지(1.9+) + 화면 가운데 큰 숫자(1.17+)
 + *   XFER <키> <주소> <포트>               자리가 났다: 같은 주소로 다시 접속 (1.20.5+, 그보다 옛 버전·로그인 단계에 붙잡아 둔 새 버전은 '다시 접속' 안내로 끊음)
 + *   KICK <키> <base64 글>                  안내하고 끊기 (옛 버전·대기 취소)
++ *   DATA <묶음>                           그 버전 묶음의 데이터를 앱이 만들어 둠 → 읽고 기다리던 사람을 들여보냄
++ *   NODATA <묶음> <FAIL|VERSION>          앱이 그 묶음을 만들지 않음(거듭 실패·마인크래프트 서버가 받지 않는 버전) → 기다리던 사람에게 안내하고 끊음
 + * 키 = 닉네임(소문자) + "|" + 접속 주소(소문자)
 + * 표준 입력이 닫히면(PC 앱이 꺼짐) 대기실도 끝낸다 — 고아로 남지 않게.
 + */
@@ -1333,6 +1411,10 @@ index 0000000..aa3b6b9
 +            if (a[1].matches("[0-9_]{1,10}")) server.onDataReady(a[1]);
 +            return;
 +        }
++        if (a[0].equals("NODATA")) { // 블록브릿지: 앱이 이 묶음을 만들지 않음(실패가 거듭됨·마인크래프트 서버가 받지 않는 버전) → 기다리던 사람에게 알리고 끊는다
++            if (a[1].matches("[0-9_]{1,10}")) server.onDataRefused(a[1], a.length > 2 && a[2].equals("VERSION"));
++            return;
++        }
 +        ClientConnection c = find(a[1]);
 +        if (c == null || !c.isConnected()) return;
 +        Version v = c.getClientVersion();
@@ -1368,10 +1450,10 @@ index 0000000..aa3b6b9
 +}
 diff --git a/src/main/java/ua/nanit/limbo/server/SessionAuth.java b/src/main/java/ua/nanit/limbo/server/SessionAuth.java
 new file mode 100644
-index 0000000..518e119
+index 0000000..0ca733d
 --- /dev/null
 +++ b/src/main/java/ua/nanit/limbo/server/SessionAuth.java
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,177 @@
 +/*
 + * BlockBridge addition to NanoLimbo (2026-12), for the BlockBridge waiting room.
 + *
@@ -1432,7 +1514,53 @@ index 0000000..518e119
 +    // test hook: the BlockBridge tests point this at a fake session server. Default: Mojang.
 +    private static final String BASE = System.getenv().getOrDefault("BB_LIMBO_SESSION_URL", "https://sessionserver.mojang.com").replaceAll("/+$", "");
 +
++    // Limits on checks sent to the session server (a flood of logins must not get this PC rate-limited by Mojang for everyone).
++    // Over a limit the new login is told to come back a little later.
++    public static final int MAX_AT_ONCE = 8;
++    public static final int MAX_PER_MINUTE = 120;
++    private static int live;
++    private static long windowAt;
++    private static int inWindow;
++
 +    private SessionAuth() {
++    }
++
++    /** Takes a place for one check. false = over a limit (do not ask the session server). Pair every true with finish(). */
++    public static synchronized boolean tryStart() {
++        long now = System.nanoTime();
++        if (now - windowAt >= 60_000_000_000L) {
++            windowAt = now;
++            inWindow = 0;
++        }
++        if (live >= MAX_AT_ONCE || inWindow >= MAX_PER_MINUTE) {
++            return false;
++        }
++        live++;
++        inWindow++;
++        return true;
++    }
++
++    public static synchronized void finish() {
++        if (live > 0) {
++            live--;
++        }
++    }
++
++    /** 1.19-1.19.2 signed encryption response: the verify token and salt signed with the client's profile key (SHA256withRSA, as vanilla). */
++    public static boolean isTokenSignatureValid(byte[] profileKey, byte[] token, long salt, byte[] signature) {
++        if (profileKey == null || signature == null) {
++            return false;
++        }
++        try {
++            java.security.PublicKey key = java.security.KeyFactory.getInstance("RSA").generatePublic(new java.security.spec.X509EncodedKeySpec(profileKey));
++            java.security.Signature s = java.security.Signature.getInstance("SHA256withRSA");
++            s.initVerify(key);
++            s.update(token);
++            s.update(java.nio.ByteBuffer.allocate(8).putLong(salt).array());
++            return s.verify(signature);
++        } catch (GeneralSecurityException | RuntimeException e) {
++            return false;
++        }
 +    }
 +
 +    private static KeyPair newKeys() {
