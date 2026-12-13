@@ -1,5 +1,5 @@
 diff --git a/src/main/java/ua/nanit/limbo/connection/ClientConnection.java b/src/main/java/ua/nanit/limbo/connection/ClientConnection.java
-index 38c9037..1ea1971 100644
+index 38c9037..4bea06d 100644
 --- a/src/main/java/ua/nanit/limbo/connection/ClientConnection.java
 +++ b/src/main/java/ua/nanit/limbo/connection/ClientConnection.java
 @@ -13,6 +13,9 @@
@@ -20,7 +20,7 @@ index 38c9037..1ea1971 100644
  import ua.nanit.limbo.protocol.packets.play.PacketDisconnect;
  import ua.nanit.limbo.protocol.packets.play.PacketKeepAlive;
  import ua.nanit.limbo.protocol.registry.State;
-@@ -69,6 +73,27 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+@@ -69,6 +73,34 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
  
      @Setter
      private int velocityLoginMessageId = -1;
@@ -43,12 +43,19 @@ index 38c9037..1ea1971 100644
 +    private State encoderState; // 블록브릿지: 보내는 패킷 단계(로그인 성공 직후엔 state 보다 먼저 설정 단계로 바뀐다)
 +    @Getter
 +    private boolean dataWait; // BlockBridge: logged in, but this version's registry data is not on this PC yet (the app is making it)
++    private long dataWaitSince; // BlockBridge: when dataWait started (the login screen shows no text, so a long wait is ended with a status message)
++    private static final long DATA_WAIT_MAX_MS = dataWaitMaxMs();
++    private static long dataWaitMaxMs() {
++        String v = System.getenv("BB_LIMBO_DATA_WAIT_MS"); // test hook only
++        try { return v == null ? 90_000L : Math.max(1_000L, Long.parseLong(v)); } catch (NumberFormatException e) { return 90_000L; }
++    }
++    private static final Component DATA_PREPARING = Component.text("이 버전으로 기다릴 준비를 하고 있어요. 대기 순서는 2분 동안 그대로 있으니 잠시 후 다시 접속해 주세요", net.kyori.adventure.text.format.NamedTextColor.YELLOW);
 +    @Getter
 +    private int heldProtocol; // 블록브릿지: 이 대기실이 아직 모르는 (더 새) 버전이면 그 프로토콜 번호. 0 이면 아는 버전
      private boolean knownPacksReceived;
  
      public ClientConnection(@NonNull Channel channel,
-@@ -148,11 +173,30 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+@@ -148,11 +180,31 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
              return;
          }
  
@@ -57,11 +64,12 @@ index 38c9037..1ea1971 100644
 -            oldConnection.disconnect(Component.text("You logged in from another location", NamedTextColor.RED));
 +        if (!join()) {
 +            return;
-         }
- 
++        }
++
 +        if (!server.getDimensionRegistry().hasData(clientVersion)) {
 +            // BlockBridge: this version's data is made on this PC on first use. Wait in the login stage (place in the queue is kept)
 +            this.dataWait = true;
++            this.dataWaitSince = System.currentTimeMillis();
 +            server.requestData(clientVersion);
 +            sendLoginHoldPing();
 +            return;
@@ -73,16 +81,16 @@ index 38c9037..1ea1971 100644
 +    public void resumeAfterData() {
 +        if (!dataWait || !isConnected() || !state.equals(State.LOGIN) || !server.getDimensionRegistry().hasData(clientVersion)) {
 +            return;
-+        }
+         }
 +        this.dataWait = false;
 +        finishLogin();
 +    }
-+
+ 
 +    private void finishLogin() {
          sendPacket(PacketSnapshots.PACKET_LOGIN_SUCCESS);
  
          // Preparing for configuration mode
-@@ -164,6 +208,73 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+@@ -164,6 +216,73 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
          spawnPlayer();
      }
  
@@ -156,7 +164,7 @@ index 38c9037..1ea1971 100644
      public void spawnPlayer() {
          updateState(State.PLAY);
  
-@@ -288,7 +399,8 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+@@ -288,7 +407,8 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
          }
  
          Packet packet;
@@ -166,18 +174,25 @@ index 38c9037..1ea1971 100644
              PacketLoginDisconnect packetLoginDisconnect = new PacketLoginDisconnect();
              packetLoginDisconnect.setReason(reason);
              packet = packetLoginDisconnect;
-@@ -314,6 +426,10 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+@@ -314,6 +434,17 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
      }
  
      public void sendKeepAlive() {
 +        if ((heldProtocol != 0 || dataWait) && state.equals(State.LOGIN)) {
++            if (dataWait && System.currentTimeMillis() - dataWaitSince > DATA_WAIT_MAX_MS) {
++                // Another version's data may be made first (one at a time) or this one is slow: the login screen cannot show why, so say it and close
++                // (the queue keeps the place for 2 minutes; coming back starts the wait again, and the data is usually ready by then)
++                dataWait = false;
++                disconnect(DATA_PREPARING);
++                return;
++            }
 +            sendLoginHoldPing();
 +            return;
 +        }
          if (state.equals(State.PLAY)) {
              PacketKeepAlive keepAlive = new PacketKeepAlive();
              keepAlive.setId(ThreadLocalRandom.current().nextLong());
-@@ -345,11 +461,13 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+@@ -345,11 +476,13 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
  
      public void updateState(@NonNull State state) {
          this.state = state;
@@ -192,7 +207,7 @@ index 38c9037..1ea1971 100644
      }
  
 diff --git a/src/main/java/ua/nanit/limbo/connection/PacketHandler.java b/src/main/java/ua/nanit/limbo/connection/PacketHandler.java
-index ac56783..337f14d 100644
+index ac56783..8af96f8 100644
 --- a/src/main/java/ua/nanit/limbo/connection/PacketHandler.java
 +++ b/src/main/java/ua/nanit/limbo/connection/PacketHandler.java
 @@ -13,6 +13,9 @@
@@ -286,7 +301,7 @@ index ac56783..337f14d 100644
          if (server.getConfig().getMaxPlayers() > 0 &&
                  server.getConnections().getCount() >= server.getConfig().getMaxPlayers()) {
              conn.disconnect(Component.text("Too many players connected", NamedTextColor.RED));
-@@ -157,9 +194,101 @@ public class PacketHandler {
+@@ -157,9 +194,113 @@ public class PacketHandler {
              }
          }
  
@@ -298,6 +313,13 @@ index ac56783..337f14d 100644
 +            ThreadLocalRandom.current().nextBytes(token);
 +            conn.setVerifyToken(token);
 +            conn.sendPacket(new PacketEncryptionRequest(SessionAuth.publicKey(), token));
++            // No answer in time: close. A same-name check ("verified only") gets 10 s, so nobody can hold that single slot by staying silent
++            long wait = conn.isVerifiedOnly() ? 10 : 30;
++            conn.getChannel().eventLoop().schedule(() -> {
++                if (conn.isConnected() && conn.getVerifyToken() == token) {
++                    conn.disconnect(AUTH_FAILED);
++                }
++            }, wait, java.util.concurrent.TimeUnit.SECONDS);
 +            return;
 +        }
 +
@@ -306,7 +328,6 @@ index ac56783..337f14d 100644
  
 +    private static final Component SAME_NAME_WAITING = Component.text("같은 이름으로 이미 기다리고 있어요", NamedTextColor.RED);
 +    private static final Component REPLACED_BY_VERIFIED = Component.text("같은 이름의 정품 계정이 들어와서 대기에서 빠졌어요", NamedTextColor.RED);
-+    private static final Component AUTH_BUSY = Component.text("지금 접속하는 사람이 많아요. 잠시 후 다시 접속해 주세요", NamedTextColor.RED);
 +    private static final Component AUTH_FAILED = Component.text("정품 로그인을 확인하지 못했어요. 마인크래프트를 다시 켜고 접속해 주세요.", NamedTextColor.RED);
 +
 +    public void handle(@NonNull ClientConnection conn, @NonNull PacketBbHello packet) {
@@ -345,7 +366,13 @@ index ac56783..337f14d 100644
 +        }
 +        conn.setPlayerKey(null);
 +        if (!SessionAuth.tryStart()) {
-+            conn.disconnect(AUTH_BUSY); // too many checks at once or in the last minute: protect the session server limit
++            // Too many checks at once or in the last minute (protects the session server limit): same as "session server unreachable" —
++            // wait in the normal line without priority, so filling the limit with fake answers cannot shut everyone out.
++            if (conn.isVerifiedOnly()) {
++                conn.disconnect(SAME_NAME_WAITING);
++                return;
++            }
++            conn.fireLoginSuccess();
 +            return;
 +        }
 +        SessionAuth.hasJoined(name, SessionAuth.serverHash(secret)).whenComplete((o, e) -> SessionAuth.finish()).thenAccept((o) -> conn.getChannel().eventLoop().execute(() -> {
