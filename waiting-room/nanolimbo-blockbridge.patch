@@ -1,0 +1,2381 @@
+diff --git a/src/main/java/ua/nanit/limbo/connection/ClientConnection.java b/src/main/java/ua/nanit/limbo/connection/ClientConnection.java
+index 38c9037..312b036 100644
+--- a/src/main/java/ua/nanit/limbo/connection/ClientConnection.java
++++ b/src/main/java/ua/nanit/limbo/connection/ClientConnection.java
+@@ -13,6 +13,9 @@
+  *
+  * You should have received a copy of the GNU General Public License
+  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ *
++ * Modified by BlockBridge (2026-12) for the BlockBridge waiting room: see waiting-room/README.md in
++ * https://github.com/blockbridge26/public for the list of changes.
+  */
+ 
+ package ua.nanit.limbo.connection;
+@@ -36,6 +39,7 @@ import ua.nanit.limbo.connection.pipeline.PacketEncoder;
+ import ua.nanit.limbo.protocol.Packet;
+ import ua.nanit.limbo.protocol.PacketSnapshot;
+ import ua.nanit.limbo.protocol.packets.login.PacketLoginDisconnect;
++import ua.nanit.limbo.protocol.packets.login.PacketLoginPluginRequest;
+ import ua.nanit.limbo.protocol.packets.play.PacketDisconnect;
+ import ua.nanit.limbo.protocol.packets.play.PacketKeepAlive;
+ import ua.nanit.limbo.protocol.registry.State;
+@@ -69,6 +73,23 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+ 
+     @Setter
+     private int velocityLoginMessageId = -1;
++    @Setter
++    private String virtualHost = ""; // 블록브릿지: 들어올 때 쓴 주소 (대기열 키)
++    @Setter
++    private volatile boolean queueBar; // 블록브릿지: 순번 보스바를 만들었는지
++    @Getter @Setter
++    private boolean onlineAuth; // BlockBridge: the app asked for a premium login check on this connection (PacketBbHello)
++    @Getter @Setter
++    private boolean verifiedOnly; // BlockBridge: same name already waiting unverified, so admit this connection only if verified
++    @Getter @Setter
++    private int bbConnId; // BlockBridge: the app's connection number, echoed in BB_LIMBO_AUTH
++    @Getter @Setter
++    private byte[] verifyToken; // BlockBridge: sent in the encryption request, null when no check is pending
++    private State encoderState; // 블록브릿지: 보내는 패킷 단계(로그인 성공 직후엔 state 보다 먼저 설정 단계로 바뀐다)
++    @Getter
++    private boolean dataWait; // BlockBridge: logged in, but this version's registry data is not on this PC yet (the app is making it)
++    @Getter
++    private int heldProtocol; // 블록브릿지: 이 대기실이 아직 모르는 (더 새) 버전이면 그 프로토콜 번호. 0 이면 아는 버전
+     private boolean knownPacksReceived;
+ 
+     public ClientConnection(@NonNull Channel channel,
+@@ -150,9 +171,29 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+ 
+         ClientConnection oldConnection = this.server.getConnections().addConnection(this);
+         if (oldConnection != null) {
+-            oldConnection.disconnect(Component.text("You logged in from another location", NamedTextColor.RED));
++            oldConnection.disconnect(Component.text("다른 곳에서 같은 닉네임으로 대기실에 들어왔어요", NamedTextColor.RED)); // 블록브릿지: 한국어 안내
++        }
++
++        if (!server.getDimensionRegistry().hasData(clientVersion)) {
++            // BlockBridge: this version's data is made on this PC on first use. Wait in the login stage (place in the queue is kept)
++            this.dataWait = true;
++            server.requestData(clientVersion);
++            sendLoginHoldPing();
++            return;
++        }
++        finishLogin();
++    }
++
++    /** BlockBridge: the data this held connection was waiting for is loaded (DATA command). Runs on this connection's event loop. */
++    public void resumeAfterData() {
++        if (!dataWait || !isConnected() || !state.equals(State.LOGIN) || !server.getDimensionRegistry().hasData(clientVersion)) {
++            return;
+         }
++        this.dataWait = false;
++        finishLogin();
++    }
+ 
++    private void finishLogin() {
+         sendPacket(PacketSnapshots.PACKET_LOGIN_SUCCESS);
+ 
+         // Preparing for configuration mode
+@@ -164,6 +205,43 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+         spawnPlayer();
+     }
+ 
++    /**
++     * 블록브릿지: 이 대기실이 아직 모르는 새 버전의 접속자는 거절하지 않고 로그인 단계에 붙잡아 둔다(화면: '로그인 중').
++     * 로그인 단계 패킷(로그인 시작의 첫 칸 닉네임·custom_query·login_disconnect)은 1.13 부터 그대로라 새 버전도 같은 방식으로 받는다.
++     * 순번 표시는 못 하지만 대기열 순서는 그대로 지키고, 자리가 나면(XFER) '다시 접속해 주세요' 로 끊어 자리를 잡게 한다.
++     */
++    /** BlockBridge: turns on AES/CFB8 for both directions (after the encryption response), at the head of the pipeline. */
++    public void enableEncryption(byte[] secret) throws java.security.GeneralSecurityException {
++        channel.pipeline().addFirst("bb_encrypt", new ua.nanit.limbo.connection.pipeline.CipherCodec.Encoder(
++                ua.nanit.limbo.connection.pipeline.CipherCodec.cipher(javax.crypto.Cipher.ENCRYPT_MODE, secret)));
++        channel.pipeline().addFirst("bb_decrypt", new ua.nanit.limbo.connection.pipeline.CipherCodec.Decoder(
++                ua.nanit.limbo.connection.pipeline.CipherCodec.cipher(javax.crypto.Cipher.DECRYPT_MODE, secret)));
++    }
++
++    public void holdInLogin(int protocol) {
++        this.heldProtocol = protocol;
++    }
++
++    public void startLoginHold() {
++        if (!isConnected()) {
++            return;
++        }
++        ClientConnection oldConnection = this.server.getConnections().addConnection(this);
++        if (oldConnection != null) {
++            oldConnection.disconnect(Component.text("다른 곳에서 같은 닉네임으로 대기실에 들어왔어요", NamedTextColor.RED));
++        }
++        sendLoginHoldPing();
++    }
++
++    private void sendLoginHoldPing() {
++        // 응답(custom_query_answer '모름')이 5초마다 와서 양쪽 읽기 시간 초과(30초)를 막는다. 내용 없음
++        PacketLoginPluginRequest ping = new PacketLoginPluginRequest();
++        ping.setMessageId(ThreadLocalRandom.current().nextInt(1, Integer.MAX_VALUE));
++        ping.setChannel("blockbridge:wait");
++        ping.setData(io.netty.buffer.Unpooled.EMPTY_BUFFER);
++        sendPacket(ping);
++    }
++
+     public void spawnPlayer() {
+         updateState(State.PLAY);
+ 
+@@ -288,7 +366,8 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+         }
+ 
+         Packet packet;
+-        if (this.state == State.LOGIN) {
++        // 블록브릿지: 로그인 성공을 보낸 뒤(1.20.2+)엔 클라가 이미 설정 단계라 보내는 쪽 단계(encoderState)로 고른다 — 로그인용 끊기 패킷은 설정 단계 표에 없어 빈 패킷이 나간다
++        if (this.encoderState == State.LOGIN) {
+             PacketLoginDisconnect packetLoginDisconnect = new PacketLoginDisconnect();
+             packetLoginDisconnect.setReason(reason);
+             packet = packetLoginDisconnect;
+@@ -314,6 +393,10 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+     }
+ 
+     public void sendKeepAlive() {
++        if ((heldProtocol != 0 || dataWait) && state.equals(State.LOGIN)) {
++            sendLoginHoldPing();
++            return;
++        }
+         if (state.equals(State.PLAY)) {
+             PacketKeepAlive keepAlive = new PacketKeepAlive();
+             keepAlive.setId(ThreadLocalRandom.current().nextLong());
+@@ -345,11 +428,13 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+ 
+     public void updateState(@NonNull State state) {
+         this.state = state;
++        this.encoderState = state;
+         decoder.updateState(state);
+         encoder.updateState(state);
+     }
+ 
+     public void updateEncoderState(@NonNull State state) {
++        this.encoderState = state;
+         encoder.updateState(state);
+     }
+ 
+diff --git a/src/main/java/ua/nanit/limbo/connection/PacketHandler.java b/src/main/java/ua/nanit/limbo/connection/PacketHandler.java
+index ac56783..a996eae 100644
+--- a/src/main/java/ua/nanit/limbo/connection/PacketHandler.java
++++ b/src/main/java/ua/nanit/limbo/connection/PacketHandler.java
+@@ -13,6 +13,9 @@
+  *
+  * You should have received a copy of the GNU General Public License
+  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ *
++ * Modified by BlockBridge (2026-12) for the BlockBridge waiting room: see waiting-room/README.md in
++ * https://github.com/blockbridge26/public for the list of changes.
+  */
+ 
+ package ua.nanit.limbo.connection;
+@@ -24,9 +27,12 @@ import net.kyori.adventure.text.Component;
+ import net.kyori.adventure.text.format.NamedTextColor;
+ import ua.nanit.limbo.LimboConstants;
+ import ua.nanit.limbo.protocol.ByteMessage;
++import ua.nanit.limbo.protocol.packets.PacketBbHello;
+ import ua.nanit.limbo.protocol.packets.PacketHandshake;
+ import ua.nanit.limbo.protocol.packets.configuration.PacketFinishConfiguration;
+ import ua.nanit.limbo.protocol.packets.configuration.PacketKnownPacks;
++import ua.nanit.limbo.protocol.packets.login.PacketEncryptionRequest;
++import ua.nanit.limbo.protocol.packets.login.PacketEncryptionResponse;
+ import ua.nanit.limbo.protocol.packets.login.PacketLoginAcknowledged;
+ import ua.nanit.limbo.protocol.packets.login.PacketLoginPluginRequest;
+ import ua.nanit.limbo.protocol.packets.login.PacketLoginPluginResponse;
+@@ -37,11 +43,16 @@ import ua.nanit.limbo.protocol.packets.status.PacketStatusResponse;
+ import ua.nanit.limbo.protocol.registry.State;
+ import ua.nanit.limbo.protocol.registry.Version;
+ import ua.nanit.limbo.server.LimboServer;
++import ua.nanit.limbo.server.QueueControl;
++import ua.nanit.limbo.server.SessionAuth;
+ import ua.nanit.limbo.server.Log;
+ import ua.nanit.limbo.util.ComponentUtils;
+ import ua.nanit.limbo.util.UUIDUtils;
+ import ua.nanit.limbo.util.ForwardingUtils;
+ 
++import java.security.GeneralSecurityException;
++import java.security.MessageDigest;
++import java.util.List;
+ import java.util.UUID;
+ import java.util.concurrent.ThreadLocalRandom;
+ 
+@@ -52,6 +63,7 @@ public class PacketHandler {
+ 
+     public void handle(@NonNull ClientConnection conn, @NonNull PacketHandshake packet) {
+         conn.updateVersion(packet.getVersion());
++        conn.setVirtualHost(packet.getHost());
+ 
+         switch (packet.getIntent()) {
+             case STATUS -> {
+@@ -63,8 +75,17 @@ public class PacketHandler {
+                 conn.updateState(State.LOGIN);
+ 
+                 if (!conn.getClientVersion().isSupported()) {
+-                    conn.disconnect(Component.text("Unsupported client version", NamedTextColor.RED));
+-                    return;
++                    // 블록브릿지: 버전 때문에 거절하지 않는다. 1.13(393) 이후의 모르는 번호 = 이 대기실보다 새 버전 → 로그인 단계에 붙잡아 둔다.
++                    // 393 미만인데 모르는 번호는 실제 출시 버전에 없다(1.7.2~1.12.2 는 모두 앎) → 깨진 접속으로 보고 우리 글로 끊는다.
++                    int protocol = packet.getProtocolNumber();
++                    if (QueueControl.isEnabled() && protocol >= Version.V1_13.getProtocolNumber()) {
++                        System.out.println("BB_LIMBO_UNKNOWN_PROTOCOL " + protocol); // PC 앱이 기록한다(이 버전을 넣은 대기실로 업데이트할 신호)
++                        conn.holdInLogin(protocol);
++                    } else {
++                        System.out.println("BB_LIMBO_BAD_PROTOCOL " + protocol);
++                        conn.disconnect(Component.text("접속 정보가 올바르지 않아요. 마인크래프트를 다시 켜고 접속해 주세요.", NamedTextColor.RED));
++                        return;
++                    }
+                 }
+ 
+                 if (this.server.getConfig().getInfoForwarding().isLegacy()) {
+@@ -126,6 +147,12 @@ public class PacketHandler {
+         if (conn.getUsername() != null) {
+             return;
+         }
++        if (conn.getHeldProtocol() != 0) {
++            conn.getGameProfile().setUsername(packet.getUsername());
++            conn.getGameProfile().setUuid(UUIDUtils.getOfflineModeUuid(packet.getUsername()));
++            conn.startLoginHold();
++            return;
++        }
+         if (server.getConfig().getMaxPlayers() > 0 &&
+                 server.getConnections().getCount() >= server.getConfig().getMaxPlayers()) {
+             conn.disconnect(Component.text("Too many players connected", NamedTextColor.RED));
+@@ -157,9 +184,87 @@ public class PacketHandler {
+             }
+         }
+ 
++        if (conn.isOnlineAuth() && !server.getConfig().getInfoForwarding().isModern()) {
++            // BlockBridge: premium login check (same on every version). The result goes to the app as BB_LIMBO_AUTH; the relay
++            // gives queue priority (OP / priority list) only to verified players.
++            byte[] token = new byte[4];
++            ThreadLocalRandom.current().nextBytes(token);
++            conn.setVerifyToken(token);
++            conn.sendPacket(new PacketEncryptionRequest(SessionAuth.publicKey(), token));
++            return;
++        }
++
+         conn.fireLoginSuccess();
+     }
+ 
++    private static final Component SAME_NAME_WAITING = Component.text("같은 이름으로 이미 기다리고 있어요", NamedTextColor.RED);
++    private static final Component REPLACED_BY_VERIFIED = Component.text("같은 이름의 정품 계정이 들어와서 대기에서 빠졌어요", NamedTextColor.RED);
++    private static final Component AUTH_FAILED = Component.text("정품 로그인을 확인하지 못했어요. 마인크래프트를 다시 켜고 접속해 주세요.", NamedTextColor.RED);
++
++    public void handle(@NonNull ClientConnection conn, @NonNull PacketBbHello packet) {
++        conn.setOnlineAuth(packet.isOnlineAuth());
++        conn.setVerifiedOnly(packet.isOnlineAuth() && packet.isVerifiedOnly());
++        conn.setBbConnId(packet.getConnId());
++    }
++
++    public void handle(@NonNull ClientConnection conn, @NonNull PacketEncryptionResponse packet) {
++        byte[] token = conn.getVerifyToken();
++        String name = conn.getUsername();
++        if (token == null || name == null) {
++            conn.disconnect(AUTH_FAILED);
++            return;
++        }
++        conn.setVerifyToken(null);
++        byte[] secret;
++        try {
++            secret = SessionAuth.decrypt(packet.getSharedSecret());
++            if (secret.length != 16) {
++                throw new GeneralSecurityException("shared secret length");
++            }
++            if (packet.getVerifyToken() != null && !MessageDigest.isEqual(token, SessionAuth.decrypt(packet.getVerifyToken()))) {
++                throw new GeneralSecurityException("verify token");
++            }
++            conn.enableEncryption(secret);
++        } catch (GeneralSecurityException e) {
++            conn.disconnect(AUTH_FAILED);
++            return;
++        }
++        SessionAuth.hasJoined(name, SessionAuth.serverHash(secret)).thenAccept((o) -> conn.getChannel().eventLoop().execute(() -> {
++            if (!conn.isConnected()) {
++                return;
++            }
++            switch (o.result()) {
++                case REJECTED -> conn.disconnect(AUTH_FAILED);
++                case VERIFIED -> {
++                    if (!o.name().equalsIgnoreCase(name)) {
++                        conn.disconnect(AUTH_FAILED);
++                        return;
++                    }
++                    conn.getGameProfile().setUuid(o.uuid()); // memory only, for this connection
++                    // A verified player takes over the name: anyone else waiting here under it (unverified) is moved out
++                    String key = QueueControl.keyOf(conn);
++                    for (ClientConnection other : List.copyOf(server.getConnections().getAllConnections())) {
++                        if (other != conn && QueueControl.keyOf(other).equals(key)) {
++                            other.disconnect(REPLACED_BY_VERIFIED);
++                        }
++                    }
++                    if (QueueControl.isEnabled()) {
++                        System.out.println("BB_LIMBO_AUTH " + conn.getBbConnId() + " " + QueueControl.keyOf(conn));
++                        System.out.flush();
++                    }
++                    conn.fireLoginSuccess();
++                }
++                default -> {
++                    if (conn.isVerifiedOnly()) {
++                        conn.disconnect(SAME_NAME_WAITING); // same name already waiting and this one could not be verified
++                        return;
++                    }
++                    conn.fireLoginSuccess(); // session server unreachable: wait in the normal line, no priority
++                }
++            }
++        }));
++    }
++
+     public void handle(@NonNull ClientConnection conn, @NonNull PacketLoginPluginResponse packet) {
+         if (conn.getUsername() != null) {
+             return;
+diff --git a/src/main/java/ua/nanit/limbo/connection/pipeline/CipherCodec.java b/src/main/java/ua/nanit/limbo/connection/pipeline/CipherCodec.java
+new file mode 100644
+index 0000000..a6b3e89
+--- /dev/null
++++ b/src/main/java/ua/nanit/limbo/connection/pipeline/CipherCodec.java
+@@ -0,0 +1,83 @@
++/*
++ * BlockBridge addition to NanoLimbo (2026-12), for the BlockBridge waiting room.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++package ua.nanit.limbo.connection.pipeline;
++
++import io.netty.buffer.ByteBuf;
++import io.netty.channel.ChannelHandlerContext;
++import io.netty.handler.codec.MessageToByteEncoder;
++import io.netty.handler.codec.MessageToMessageDecoder;
++
++import javax.crypto.Cipher;
++import javax.crypto.spec.IvParameterSpec;
++import javax.crypto.spec.SecretKeySpec;
++import java.security.GeneralSecurityException;
++import java.util.List;
++
++/**
++ * BlockBridge modification: AES/CFB8 stream encryption used by Minecraft after the encryption response
++ * (key = IV = the 16-byte shared secret, the same on every version 1.7.2+). Installed at the head of the pipeline.
++ */
++public final class CipherCodec {
++
++    private CipherCodec() {
++    }
++
++    public static Cipher cipher(int mode, byte[] secret) throws GeneralSecurityException {
++        Cipher c = Cipher.getInstance("AES/CFB8/NoPadding");
++        c.init(mode, new SecretKeySpec(secret, "AES"), new IvParameterSpec(secret));
++        return c;
++    }
++
++    private static byte[] update(Cipher cipher, byte[] b) {
++        if (b.length == 0) {
++            return b;
++        }
++        byte[] r = cipher.update(b);
++        return r == null ? new byte[0] : r;
++    }
++
++    public static final class Decoder extends MessageToMessageDecoder<ByteBuf> {
++        private final Cipher cipher;
++
++        public Decoder(Cipher cipher) {
++            this.cipher = cipher;
++        }
++
++        @Override
++        protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) {
++            byte[] b = new byte[in.readableBytes()];
++            in.readBytes(b);
++            out.add(ctx.alloc().buffer(b.length).writeBytes(update(cipher, b)));
++        }
++    }
++
++    public static final class Encoder extends MessageToByteEncoder<ByteBuf> {
++        private final Cipher cipher;
++
++        public Encoder(Cipher cipher) {
++            this.cipher = cipher;
++        }
++
++        @Override
++        protected void encode(ChannelHandlerContext ctx, ByteBuf in, ByteBuf out) {
++            byte[] b = new byte[in.readableBytes()];
++            in.readBytes(b);
++            out.writeBytes(update(cipher, b));
++        }
++    }
++}
+diff --git a/src/main/java/ua/nanit/limbo/protocol/packets/PacketBbHello.java b/src/main/java/ua/nanit/limbo/protocol/packets/PacketBbHello.java
+new file mode 100644
+index 0000000..0b4af0e
+--- /dev/null
++++ b/src/main/java/ua/nanit/limbo/protocol/packets/PacketBbHello.java
+@@ -0,0 +1,59 @@
++/*
++ * BlockBridge addition to NanoLimbo (2026-12), for the BlockBridge waiting room.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++package ua.nanit.limbo.protocol.packets;
++
++import lombok.Getter;
++import lombok.NonNull;
++import ua.nanit.limbo.connection.ClientConnection;
++import ua.nanit.limbo.protocol.ByteMessage;
++import ua.nanit.limbo.protocol.PacketIn;
++import ua.nanit.limbo.protocol.registry.Version;
++import ua.nanit.limbo.server.LimboServer;
++
++/**
++ * BlockBridge modification: the BlockBridge PC app writes this frame (id 0x7F, handshaking state) right after it opens
++ * a waiting-room connection, before any player bytes. Body: [flags byte: 1 = verify premium login, 2 = admit only if verified][connection number varint].
++ * Flag 2 is set when the same name is already waiting unverified: a verified newcomer replaces that waiter, anyone else is turned away.
++ * The connection number only tells the app which BlockBridge relay link the BB_LIMBO_AUTH result belongs to.
++ * Without this frame no premium check is done (unverified = no queue priority, the safe side).
++ */
++@Getter
++public class PacketBbHello implements PacketIn {
++
++    private boolean onlineAuth;
++    private boolean verifiedOnly;
++    private int connId;
++
++    @Override
++    public void decode(@NonNull ByteMessage msg, @NonNull Version version) {
++        byte flags = msg.readByte();
++        this.onlineAuth = (flags & 1) != 0;
++        this.verifiedOnly = (flags & 2) != 0;
++        this.connId = msg.readVarInt();
++    }
++
++    @Override
++    public void handle(@NonNull ClientConnection conn, @NonNull LimboServer server) {
++        server.getPacketHandler().handle(conn, this);
++    }
++
++    @Override
++    public String toString() {
++        return getClass().getSimpleName();
++    }
++}
+diff --git a/src/main/java/ua/nanit/limbo/protocol/packets/PacketHandshake.java b/src/main/java/ua/nanit/limbo/protocol/packets/PacketHandshake.java
+index bd8bc02..490b8ee 100644
+--- a/src/main/java/ua/nanit/limbo/protocol/packets/PacketHandshake.java
++++ b/src/main/java/ua/nanit/limbo/protocol/packets/PacketHandshake.java
+@@ -13,6 +13,9 @@
+  *
+  * You should have received a copy of the GNU General Public License
+  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ *
++ * Modified by BlockBridge (2026-12) for the BlockBridge waiting room: see waiting-room/README.md in
++ * https://github.com/blockbridge26/public for the list of changes.
+  */
+ 
+ package ua.nanit.limbo.protocol.packets;
+@@ -33,14 +36,20 @@ import ua.nanit.limbo.server.LimboServer;
+ public class PacketHandshake implements PacketIn {
+ 
+     private Version version;
++    private int protocolNumber; // 블록브릿지: 접속자가 보낸 프로토콜 번호 그대로 (모르는 새 버전 기록·처리용)
+     private String host;
+     private int port;
+     private Intent intent;
+ 
++    public PacketHandshake(Version version, String host, int port, Intent intent) {
++        this(version, version.getProtocolNumber(), host, port, intent);
++    }
++
+     @Override
+     public void decode(@NonNull ByteMessage msg, @NonNull Version version) {
+         try {
+-            this.version = Version.of(msg.readVarInt());
++            this.protocolNumber = msg.readVarInt();
++            this.version = Version.of(this.protocolNumber);
+         } catch (IllegalArgumentException e) {
+             this.version = Version.UNDEFINED;
+         }
+diff --git a/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketEncryptionRequest.java b/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketEncryptionRequest.java
+new file mode 100644
+index 0000000..743abfd
+--- /dev/null
++++ b/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketEncryptionRequest.java
+@@ -0,0 +1,62 @@
++/*
++ * BlockBridge addition to NanoLimbo (2026-12), for the BlockBridge waiting room.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++package ua.nanit.limbo.protocol.packets.login;
++
++import lombok.AllArgsConstructor;
++import lombok.NonNull;
++import ua.nanit.limbo.protocol.ByteMessage;
++import ua.nanit.limbo.protocol.PacketOut;
++import ua.nanit.limbo.protocol.registry.Version;
++
++/**
++ * BlockBridge modification: premium login check, encryption request (login state 0x01 on every version 1.7.2+).
++ * 1.7 prefixes byte arrays with a short, 1.8+ with a varint. 1.20.5+ appends "should authenticate" (bool).
++ */
++@AllArgsConstructor
++public class PacketEncryptionRequest implements PacketOut {
++
++    private final byte[] publicKey;
++    private final byte[] verifyToken;
++
++    /** Used only by the packet registry to look up the packet id. */
++    public PacketEncryptionRequest() {
++        this(new byte[0], new byte[0]);
++    }
++
++    @Override
++    public void encode(@NonNull ByteMessage msg, @NonNull Version version) {
++        msg.writeString(""); // serverId: empty since 1.7
++        if (version.less(Version.V1_8)) {
++            msg.writeShort(publicKey.length);
++            msg.writeBytes(publicKey);
++            msg.writeShort(verifyToken.length);
++            msg.writeBytes(verifyToken);
++        } else {
++            msg.writeBytesArray(publicKey);
++            msg.writeBytesArray(verifyToken);
++        }
++        if (version.moreOrEqual(Version.V1_20_5)) {
++            msg.writeBoolean(true);
++        }
++    }
++
++    @Override
++    public String toString() {
++        return getClass().getSimpleName();
++    }
++}
+diff --git a/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketEncryptionResponse.java b/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketEncryptionResponse.java
+new file mode 100644
+index 0000000..328434b
+--- /dev/null
++++ b/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketEncryptionResponse.java
+@@ -0,0 +1,77 @@
++/*
++ * BlockBridge addition to NanoLimbo (2026-12), for the BlockBridge waiting room.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++package ua.nanit.limbo.protocol.packets.login;
++
++import io.netty.handler.codec.DecoderException;
++import lombok.Getter;
++import lombok.NonNull;
++import ua.nanit.limbo.connection.ClientConnection;
++import ua.nanit.limbo.protocol.ByteMessage;
++import ua.nanit.limbo.protocol.PacketIn;
++import ua.nanit.limbo.protocol.registry.Version;
++import ua.nanit.limbo.server.LimboServer;
++
++/**
++ * BlockBridge modification: premium login check, encryption response (login state 0x01).
++ * 1.7: [short-length shared secret][short-length token]. 1.8-1.18.2 and 1.19.3+: varint-length arrays.
++ * 1.19-1.19.2 (759, 760): [shared secret][bool has token]([token] | [long salt][signature]). With the signature form there is
++ * no token; identity is still proven by Mojang hasJoined, whose serverId hash covers the shared secret.
++ */
++@Getter
++public class PacketEncryptionResponse implements PacketIn {
++
++    private static final int MAX = 512;
++    private byte[] sharedSecret;
++    private byte[] verifyToken; // null for the signature form (1.19-1.19.2)
++
++    @Override
++    public void decode(@NonNull ByteMessage msg, @NonNull Version version) {
++        if (version.less(Version.V1_8)) {
++            this.sharedSecret = readShortArray(msg);
++            this.verifyToken = readShortArray(msg);
++            return;
++        }
++        this.sharedSecret = msg.readArray(MAX);
++        if (version.fromTo(Version.V1_19, Version.V1_19_1) && !msg.readBoolean()) {
++            msg.readLong(); // salt
++            msg.readArray(MAX); // signature
++            return;
++        }
++        this.verifyToken = msg.readArray(MAX);
++    }
++
++    private static byte[] readShortArray(ByteMessage msg) {
++        int len = msg.readShort();
++        if (len < 0 || len > MAX) {
++            throw new DecoderException("bad array length " + len);
++        }
++        byte[] b = new byte[len];
++        msg.readBytes(b);
++        return b;
++    }
++
++    @Override
++    public void handle(@NonNull ClientConnection conn, @NonNull LimboServer server) {
++        server.getPacketHandler().handle(conn, this);
++    }
++
++    @Override
++    public String toString() {
++        return getClass().getSimpleName();
++    }
++}
+diff --git a/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketLoginStart.java b/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketLoginStart.java
+index 8924262..16ed5c2 100644
+--- a/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketLoginStart.java
++++ b/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketLoginStart.java
+@@ -13,6 +13,9 @@
+  *
+  * You should have received a copy of the GNU General Public License
+  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ *
++ * Modified by BlockBridge (2026-12) for the BlockBridge waiting room: see waiting-room/README.md in
++ * https://github.com/blockbridge26/public for the list of changes.
+  */
+ 
+ package ua.nanit.limbo.protocol.packets.login;
+@@ -43,6 +46,12 @@ public class PacketLoginStart implements PacketIn {
+     public void decode(@NonNull ByteMessage msg, @NonNull Version version) {
+         this.username = msg.readString(16);
+ 
++        if (version == Version.UNDEFINED) {
++            // 블록브릿지: 모르는 새 버전은 첫 칸(닉네임)만 읽고 나머지는 버린다 — 닉네임이 첫 칸인 것은 1.7 부터 그대로
++            msg.skipBytes(msg.readableBytes());
++            return;
++        }
++
+         if (version.fromTo(Version.V1_19, Version.V1_19_1)) {
+             this.playerPublicKey = msg.readPublicKey();
+         }
+diff --git a/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketLoginSuccess.java b/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketLoginSuccess.java
+index 3b299fc..322a3e6 100644
+--- a/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketLoginSuccess.java
++++ b/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketLoginSuccess.java
+@@ -13,6 +13,9 @@
+  *
+  * You should have received a copy of the GNU General Public License
+  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ *
++ * Modified by BlockBridge (2026-12) for the BlockBridge waiting room: see waiting-room/README.md in
++ * https://github.com/blockbridge26/public for the list of changes.
+  */
+ 
+ package ua.nanit.limbo.protocol.packets.login;
+@@ -55,6 +58,10 @@ public class PacketLoginSuccess implements PacketOut {
+         if (version.moreOrEqual(Version.V26_2)) {
+             msg.writeUuid(this.sessionId);
+         }
++        if (version.moreOrEqual(Version.V26_4)) {
++            // Connection option flags (encryption, compression)
++            msg.writeByte(0);
++        }
+     }
+ 
+     @Override
+diff --git a/src/main/java/ua/nanit/limbo/protocol/packets/play/PacketBossBarOp.java b/src/main/java/ua/nanit/limbo/protocol/packets/play/PacketBossBarOp.java
+new file mode 100644
+index 0000000..2862ef4
+--- /dev/null
++++ b/src/main/java/ua/nanit/limbo/protocol/packets/play/PacketBossBarOp.java
+@@ -0,0 +1,59 @@
++/*
++ * BlockBridge addition to NanoLimbo (2026-12), for the BlockBridge waiting room.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++package ua.nanit.limbo.protocol.packets.play;
++
++import lombok.AllArgsConstructor;
++import lombok.Data;
++import lombok.NoArgsConstructor;
++import lombok.NonNull;
++import net.kyori.adventure.text.Component;
++import ua.nanit.limbo.protocol.ByteMessage;
++import ua.nanit.limbo.protocol.PacketOut;
++import ua.nanit.limbo.protocol.registry.Version;
++
++import java.util.UUID;
++
++/** 보스바 만들기(0)·게이지(2)·글자(3) (블록브릿지 대기열 순번 게이지) */
++@Data
++@AllArgsConstructor
++@NoArgsConstructor
++public class PacketBossBarOp implements PacketOut {
++    private UUID uuid;
++    private int action;
++    private Component title;
++    private float health;
++    private int color;
++
++    @Override
++    public void encode(@NonNull ByteMessage msg, @NonNull Version version) {
++        msg.writeUuid(uuid);
++        msg.writeVarInt(action);
++        switch (action) {
++            case 0 -> {
++                msg.writeComponent(title, version);
++                msg.writeFloat(health);
++                msg.writeVarInt(color);
++                msg.writeVarInt(0); // 칸 나눔 없음
++                msg.writeByte(0);
++            }
++            case 2 -> msg.writeFloat(health);
++            case 3 -> msg.writeComponent(title, version);
++            default -> { }
++        }
++    }
++}
+diff --git a/src/main/java/ua/nanit/limbo/protocol/packets/play/PacketLogin.java b/src/main/java/ua/nanit/limbo/protocol/packets/play/PacketLogin.java
+index 7a751c2..9a3b61b 100644
+--- a/src/main/java/ua/nanit/limbo/protocol/packets/play/PacketLogin.java
++++ b/src/main/java/ua/nanit/limbo/protocol/packets/play/PacketLogin.java
+@@ -13,6 +13,9 @@
+  *
+  * You should have received a copy of the GNU General Public License
+  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ *
++ * Modified by BlockBridge (2026-12) for the BlockBridge waiting room: see waiting-room/README.md in
++ * https://github.com/blockbridge26/public for the list of changes.
+  */
+ 
+ package ua.nanit.limbo.protocol.packets.play;
+@@ -129,7 +132,9 @@ public class PacketLogin implements PacketOut {
+                 msg.writeNamespacedKey(this.dimension.getKey());
+             }
+             msg.writeNamespacedKey(this.dimension.getKey());
+-            msg.writeLong(this.seed);
++            if (version.less(Version.V26_4)) {
++                msg.writeLong(this.seed);
++            }
+             if (version.moreOrEqual(Version.V26_3)) {
+                 msg.writeVarInt(this.gameMode);
+                 msg.writeVarInt(this.previousGameMode + 1);
+@@ -139,7 +144,9 @@ public class PacketLogin implements PacketOut {
+             }
+         }
+         if (version.moreOrEqual(Version.V1_16)) {
+-            msg.writeBoolean(this.debug);
++            if (version.less(Version.V26_4)) {
++                msg.writeBoolean(this.debug);
++            }
+             msg.writeBoolean(this.flat);
+         }
+         if (version.moreOrEqual(Version.V1_19)) {
+diff --git a/src/main/java/ua/nanit/limbo/protocol/packets/play/PacketTransfer.java b/src/main/java/ua/nanit/limbo/protocol/packets/play/PacketTransfer.java
+new file mode 100644
+index 0000000..2cc859c
+--- /dev/null
++++ b/src/main/java/ua/nanit/limbo/protocol/packets/play/PacketTransfer.java
+@@ -0,0 +1,44 @@
++/*
++ * BlockBridge addition to NanoLimbo (2026-12), for the BlockBridge waiting room.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++package ua.nanit.limbo.protocol.packets.play;
++
++import lombok.AllArgsConstructor;
++import lombok.Data;
++import lombok.NoArgsConstructor;
++import lombok.NonNull;
++import ua.nanit.limbo.protocol.ByteMessage;
++import ua.nanit.limbo.protocol.PacketOut;
++import ua.nanit.limbo.protocol.registry.Version;
++
++/** 1.20.5+ 다른 서버(같은 주소)로 다시 접속시키기 (블록브릿지 대기열) */
++@Data
++@AllArgsConstructor
++@NoArgsConstructor
++public class PacketTransfer implements PacketOut {
++    private String host;
++    private int port;
++
++    @Override
++    public void encode(@NonNull ByteMessage msg, @NonNull Version version) {
++        msg.writeString(host);
++        msg.writeVarInt(port);
++        if (version.moreOrEqual(Version.V26_4)) {
++            msg.writeVarInt(0); // 26.4: 속성(문자열→문자열) 목록 — 보낼 것 없음 (바닐라 ClientboundTransferPacket 확인)
++        }
++    }
++}
+diff --git a/src/main/java/ua/nanit/limbo/protocol/registry/State.java b/src/main/java/ua/nanit/limbo/protocol/registry/State.java
+index 3e7df91..84152f1 100644
+--- a/src/main/java/ua/nanit/limbo/protocol/registry/State.java
++++ b/src/main/java/ua/nanit/limbo/protocol/registry/State.java
+@@ -13,6 +13,9 @@
+  *
+  * You should have received a copy of the GNU General Public License
+  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ *
++ * Modified by BlockBridge (2026-12) for the BlockBridge waiting room: see waiting-room/README.md in
++ * https://github.com/blockbridge26/public for the list of changes.
+  */
+ 
+ package ua.nanit.limbo.protocol.registry;
+@@ -21,6 +24,7 @@ import lombok.AllArgsConstructor;
+ import lombok.Getter;
+ import lombok.NonNull;
+ import ua.nanit.limbo.protocol.Packet;
++import ua.nanit.limbo.protocol.packets.PacketBbHello;
+ import ua.nanit.limbo.protocol.packets.PacketHandshake;
+ import ua.nanit.limbo.protocol.packets.configuration.PacketFinishConfiguration;
+ import ua.nanit.limbo.protocol.packets.configuration.PacketKnownPacks;
+@@ -46,6 +50,10 @@ public enum State {
+                     PacketHandshake::new,
+                     map(0x00, Version.getMin(), Version.getMax())
+             );
++            serverBound.register(
++                    PacketBbHello::new, // BlockBridge: the app's first frame on a waiting-room connection
++                    map(0x7F, Version.getMin(), Version.getMax())
++            );
+         }
+     },
+     STATUS {
+@@ -74,6 +82,10 @@ public enum State {
+                     PacketLoginStart::new,
+                     map(0x00, Version.getMin(), Version.getMax())
+             );
++            serverBound.register(
++                    PacketEncryptionResponse::new, // BlockBridge: premium login check
++                    map(0x01, Version.getMin(), Version.getMax())
++            );
+             serverBound.register(
+                     PacketLoginPluginResponse::new,
+                     map(0x02, Version.getMin(), Version.getMax())
+@@ -86,6 +98,10 @@ public enum State {
+                     PacketLoginDisconnect::new,
+                     map(0x00, Version.getMin(), Version.getMax())
+             );
++            clientBound.register(
++                    PacketEncryptionRequest::new, // BlockBridge: premium login check
++                    map(0x01, Version.getMin(), Version.getMax())
++            );
+             clientBound.register(
+                     PacketLoginSuccess::new,
+                     map(0x02, Version.getMin(), Version.getMax())
+@@ -194,7 +210,8 @@ public enum State {
+                     map(0x15, V1_20_3, V1_20_3),
+                     map(0x1D, V1_20_5, V1_21_4),
+                     map(0x1C, V1_21_5, V1_21_7),
+-                    map(0x20, V1_21_9, Version.getMax())
++                    map(0x20, V1_21_9, V26_3),
++                    map(0x21, V26_4, Version.getMax())
+             );
+             clientBound.register(PacketDeclareCommands::new,
+                     map(0x11, V1_13, V1_14_4),
+@@ -206,7 +223,8 @@ public enum State {
+                     map(0x0E, V1_19_3, V1_19_3),
+                     map(0x10, V1_19_4, V1_20),
+                     map(0x11, V1_20_2, V1_21_4),
+-                    map(0x10, V1_21_5, Version.getMax())
++                    map(0x10, V1_21_5, V26_3),
++                    map(0x11, V26_4, Version.getMax())
+             );
+             clientBound.register(PacketLogin::new,
+                     map(0x01, V1_7_2, V1_8),
+@@ -226,7 +244,8 @@ public enum State {
+                     map(0x2B, V1_21_5, V1_21_7),
+                     map(0x30, V1_21_9, V1_21_11),
+                     map(0x31, V26_1, V26_2),
+-                    map(0x32, V26_3, Version.getMax())
++                    map(0x32, V26_3, V26_3),
++                    map(0x33, V26_4, Version.getMax())
+             );
+             clientBound.register(PacketPluginMessage::new,
+                     map(0x19, V1_13, V1_13_2),
+@@ -241,7 +260,8 @@ public enum State {
+                     map(0x17, V1_19_4, V1_20),
+                     map(0x18, V1_20_2, V1_20_3),
+                     map(0x19, V1_20_5, V1_21_4),
+-                    map(0x18, V1_21_5, Version.getMax())
++                    map(0x18, V1_21_5, V26_3),
++                    map(0x19, V26_4, Version.getMax())
+             );
+             clientBound.register(PacketPlayerAbilities::new,
+                     map(0x39, V1_7_2, V1_8),
+@@ -263,7 +283,8 @@ public enum State {
+                     map(0x39, V1_21_5, V1_21_7),
+                     map(0x3E, V1_21_9, V1_21_11),
+                     map(0x40, V26_1, V26_2),
+-                    map(0x41, V26_3, Version.getMax())
++                    map(0x41, V26_3, V26_3),
++                    map(0x42, V26_4, Version.getMax())
+             );
+             clientBound.register(PacketPlayerPositionAndLook::new,
+                     map(0x08, V1_7_2, V1_8),
+@@ -285,7 +306,8 @@ public enum State {
+                     map(0x41, V1_21_5, V1_21_7),
+                     map(0x46, V1_21_9, V1_21_11),
+                     map(0x48, V26_1, V26_2),
+-                    map(0x49, V26_3, Version.getMax())
++                    map(0x49, V26_3, V26_3),
++                    map(0x4A, V26_4, Version.getMax())
+             );
+             clientBound.register(PacketKeepAlive::new,
+                     map(0x00, V1_7_2, V1_8),
+@@ -306,7 +328,8 @@ public enum State {
+                     map(0x26, V1_21_5, V1_21_7),
+                     map(0x2B, V1_21_9, V1_21_11),
+                     map(0x2C, V26_1, V26_2),
+-                    map(0x2D, V26_3, Version.getMax())
++                    map(0x2D, V26_3, V26_3),
++                    map(0x2E, V26_4, Version.getMax())
+             );
+             clientBound.register(PacketChatMessage::new,
+                     map(0x02, V1_7_2, V1_8),
+@@ -326,7 +349,27 @@ public enum State {
+                     map(0x72, V1_21_5, V1_21_7),
+                     map(0x77, V1_21_9, V1_21_11),
+                     map(0x79, V26_1, V26_2),
+-                    map(0x7C, V26_3, Version.getMax())
++                    map(0x7C, V26_3, V26_3),
++                    map(0x7D, V26_4, Version.getMax())
++            );
++            clientBound.register(PacketTransfer::new,
++                    map(0x73, V1_20_5, V1_21),
++                    map(0x7A, V1_21_2, V1_21_7),
++                    map(0x7F, V1_21_9, V1_21_11),
++                    map(0x81, V26_1, V26_2),
++                    map(0x84, V26_3, V26_3),
++                    map(0x85, V26_4, Version.getMax())
++            );
++            clientBound.register(PacketBossBarOp::new,
++                    map(0x0C, V1_9, V1_14_4),
++                    map(0x0D, V1_15, V1_15_2),
++                    map(0x0C, V1_16, V1_16_4),
++                    map(0x0D, V1_17, V1_18_2),
++                    map(0x0A, V1_19, V1_19_3),
++                    map(0x0B, V1_19_4, V1_20),
++                    map(0x0A, V1_20_2, V1_21_4),
++                    map(0x09, V1_21_5, V26_3),
++                    map(0x0A, V26_4, Version.getMax())
+             );
+             clientBound.register(PacketBossBar::new,
+                     map(0x0C, V1_9, V1_14_4),
+@@ -336,7 +379,8 @@ public enum State {
+                     map(0x0A, V1_19, V1_19_3),
+                     map(0x0B, V1_19_4, V1_20),
+                     map(0x0A, V1_20_2, V1_21_4),
+-                    map(0x09, V1_21_5, Version.getMax())
++                    map(0x09, V1_21_5, V26_3),
++                    map(0x0A, V26_4, Version.getMax())
+             );
+             clientBound.register(PacketPlayerInfo::new,
+                     map(0x38, V1_7_2, V1_8),
+@@ -358,7 +402,8 @@ public enum State {
+                     map(0x3F, V1_21_5, V1_21_7),
+                     map(0x44, V1_21_9, V1_21_11),
+                     map(0x46, V26_1, V26_2),
+-                    map(0x47, V26_3, Version.getMax())
++                    map(0x47, V26_3, V26_3),
++                    map(0x48, V26_4, Version.getMax())
+             );
+             clientBound.register(PacketTitleLegacy::new,
+                     map(0x45, V1_8, V1_11_1),
+@@ -382,7 +427,8 @@ public enum State {
+                     map(0x6B, V1_21_5, V1_21_7),
+                     map(0x70, V1_21_9, V1_21_11),
+                     map(0x72, V26_1, V26_2),
+-                    map(0x74, V26_3, Version.getMax())
++                    map(0x74, V26_3, V26_3),
++                    map(0x75, V26_4, Version.getMax())
+             );
+             clientBound.register(PacketTitleSetSubTitle::new,
+                     map(0x57, V1_17, V1_17_1),
+@@ -397,7 +443,8 @@ public enum State {
+                     map(0x69, V1_21_5, V1_21_7),
+                     map(0x6E, V1_21_9, V1_21_11),
+                     map(0x70, V26_1, V26_2),
+-                    map(0x72, V26_3, Version.getMax())
++                    map(0x72, V26_3, V26_3),
++                    map(0x73, V26_4, Version.getMax())
+             );
+             clientBound.register(PacketTitleTimes::new,
+                     map(0x5A, V1_17, V1_17_1),
+@@ -412,7 +459,8 @@ public enum State {
+                     map(0x6C, V1_21_5, V1_21_7),
+                     map(0x71, V1_21_9, V1_21_11),
+                     map(0x73, V26_1, V26_2),
+-                    map(0x75, V26_3, Version.getMax())
++                    map(0x75, V26_3, V26_3),
++                    map(0x76, V26_4, Version.getMax())
+             );
+             clientBound.register(PacketPlayerListHeader::new,
+                     map(0x47, V1_8, V1_8),
+@@ -437,7 +485,8 @@ public enum State {
+                     map(0x73, V1_21_5, V1_21_7),
+                     map(0x78, V1_21_9, V1_21_11),
+                     map(0x7A, V26_1, V26_2),
+-                    map(0x7D, V26_3, Version.getMax())
++                    map(0x7D, V26_3, V26_3),
++                    map(0x7E, V26_4, Version.getMax())
+             );
+             clientBound.register(PacketSpawnPosition::new,
+                     map(0x4C, V1_19_3, V1_19_3),
+@@ -449,7 +498,8 @@ public enum State {
+                     map(0x5A, V1_21_5, V1_21_7),
+                     map(0x5F, V1_21_9, V1_21_11),
+                     map(0x61, V26_1, V26_2),
+-                    map(0x63, V26_3, Version.getMax())
++                    map(0x63, V26_3, V26_3),
++                    map(0x64, V26_4, Version.getMax())
+             );
+             clientBound.register(PacketGameEvent::new,
+                     map(0x20, V1_20_3, V1_20_3),
+@@ -457,7 +507,8 @@ public enum State {
+                     map(0x23, V1_21_2, V1_21_4),
+                     map(0x22, V1_21_5, V1_21_7),
+                     map(0x26, V1_21_9, V26_2),
+-                    map(0x27, V26_3, Version.getMax())
++                    map(0x27, V26_3, V26_3),
++                    map(0x28, V26_4, Version.getMax())
+             );
+             clientBound.register(PacketChunkWithLight::new,
+                     map(0x25, V1_20_3, V1_20_3),
+@@ -466,7 +517,8 @@ public enum State {
+                     map(0x27, V1_21_5, V1_21_7),
+                     map(0x2C, V1_21_9, V1_21_11),
+                     map(0x2D, V26_1, V26_2),
+-                    map(0x2E, V26_3, Version.getMax())
++                    map(0x2E, V26_3, V26_3),
++                    map(0x2F, V26_4, Version.getMax())
+             );
+         }
+     };
+diff --git a/src/main/java/ua/nanit/limbo/protocol/registry/Version.java b/src/main/java/ua/nanit/limbo/protocol/registry/Version.java
+index ff88114..d68f390 100644
+--- a/src/main/java/ua/nanit/limbo/protocol/registry/Version.java
++++ b/src/main/java/ua/nanit/limbo/protocol/registry/Version.java
+@@ -13,6 +13,9 @@
+  *
+  * You should have received a copy of the GNU General Public License
+  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ *
++ * Modified by BlockBridge (2026-12) for the BlockBridge waiting room: see waiting-room/README.md in
++ * https://github.com/blockbridge26/public for the list of changes.
+  */
+ 
+ package ua.nanit.limbo.protocol.registry;
+@@ -94,7 +97,8 @@ public enum Version {
+     V26_1(775, "26.1"),
+     // 26.1.1-26.1.2 has same protocol number
+     V26_2(776, "26.2"),
+-    V26_3(777, "26.3");
++    V26_3(777, "26.3"),
++    V26_4(778, "26.4");
+ 
+     private static final Map<Integer, Version> VERSION_MAP;
+     private static final Version MAX;
+diff --git a/src/main/java/ua/nanit/limbo/server/LimboServer.java b/src/main/java/ua/nanit/limbo/server/LimboServer.java
+index 75a93f7..7b2102f 100644
+--- a/src/main/java/ua/nanit/limbo/server/LimboServer.java
++++ b/src/main/java/ua/nanit/limbo/server/LimboServer.java
+@@ -13,6 +13,9 @@
+  *
+  * You should have received a copy of the GNU General Public License
+  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ *
++ * Modified by BlockBridge (2026-12) for the BlockBridge waiting room: see waiting-room/README.md in
++ * https://github.com/blockbridge26/public for the list of changes.
+  */
+ 
+ package ua.nanit.limbo.server;
+@@ -64,7 +67,10 @@ public final class LimboServer {
+ 
+         PacketSnapshots.initPackets(this);
+ 
+-        startBootstrap();
++        String qc = System.getenv("BB_QUEUE_CTL"); // 블록브릿지 대기열: "stdin" 이면 제어 줄을 표준 입력으로만 받는다(포트 없음)
++        boolean bbQueue = qc != null && qc.trim().equals("stdin");
++
++        Channel bound = startBootstrap();
+ 
+         keepAliveTask = workerGroup.scheduleAtFixedRate(this::broadcastKeepAlive, 0L, 5L, TimeUnit.SECONDS);
+ 
+@@ -72,14 +78,22 @@ public final class LimboServer {
+ 
+         Log.info("Server started on %s", config.getAddress());
+ 
+-        commandManager = new CommandManager();
+-        commandManager.registerAll(this);
+-        commandManager.start();
++        if (bbQueue) {
++            // 블록브릿지: 게임 포트는 설정의 0 번(빈 포트)으로 자바가 직접 잡고, 실제 번호를 표준 출력 한 줄로 PC 앱에 알린다(포트를 미리 정해 두는 틈이 없다).
++            int port = ((java.net.InetSocketAddress) bound.localAddress()).getPort();
++            System.out.println("BB_LIMBO_PORT " + port);
++            System.out.flush();
++            new QueueControl(this).startStdin(); // 표준 입력은 콘솔 명령 대신 대기열 제어 전용
++        } else {
++            commandManager = new CommandManager();
++            commandManager.registerAll(this);
++            commandManager.start();
++        }
+ 
+         System.gc();
+     }
+ 
+-    private void startBootstrap() {
++    private Channel startBootstrap() {
+         TransportType transportType = config.getTransportType();
+         if (!transportType.isAvailable()) {
+             Log.debug("Transport type " + transportType.name() + " is not available! Using NIO.");
+@@ -94,14 +108,40 @@ public final class LimboServer {
+         bossGroup = new MultiThreadIoEventLoopGroup(config.getBossGroupSize(), ioHandlerFactory);
+         workerGroup = new MultiThreadIoEventLoopGroup(config.getWorkerGroupSize(), ioHandlerFactory);
+ 
+-        new ServerBootstrap()
++        return new ServerBootstrap()
+                 .group(bossGroup, workerGroup)
+                 .channelFactory(channelFactory)
+                 .childHandler(new ClientChannelInitializer(this))
+                 .childOption(ChannelOption.TCP_NODELAY, true)
+                 .localAddress(config.getAddress())
+                 .bind()
+-                .syncUninterruptibly();
++                .syncUninterruptibly()
++                .channel();
++    }
++
++    /** BlockBridge: asks the PC app to make this version's registry data (one line per waiting player; the app runs one job per group). */
++    public void requestData(ua.nanit.limbo.protocol.registry.Version version) {
++        DimensionRegistry.Group g = DimensionRegistry.groupOf(version);
++        if (g == null || !QueueControl.isEnabled()) {
++            return;
++        }
++        System.out.println("BB_LIMBO_NEED_DATA " + g.id() + " " + g.mojangId() + " " + g.source());
++        System.out.flush();
++    }
++
++    /** BlockBridge: the app finished a data group (DATA command). Load it, rebuild the packets, then let the held players in. */
++    public synchronized void onDataReady(String groupId) {
++        if (!dimensionRegistry.reload(groupId)) {
++            System.out.println("BB_LIMBO_DATA_BAD " + groupId);
++            System.out.flush();
++            return;
++        }
++        PacketSnapshots.initPackets(this);
++        for (ClientConnection c : java.util.List.copyOf(connections.getAllConnections())) {
++            if (c.isDataWait()) {
++                c.getChannel().eventLoop().execute(c::resumeAfterData);
++            }
++        }
+     }
+ 
+     private void broadcastKeepAlive() {
+diff --git a/src/main/java/ua/nanit/limbo/server/QueueControl.java b/src/main/java/ua/nanit/limbo/server/QueueControl.java
+new file mode 100644
+index 0000000..aa3b6b9
+--- /dev/null
++++ b/src/main/java/ua/nanit/limbo/server/QueueControl.java
+@@ -0,0 +1,125 @@
++/*
++ * BlockBridge addition to NanoLimbo (2026-12), for the BlockBridge waiting room.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++package ua.nanit.limbo.server;
++
++import net.kyori.adventure.text.Component;
++import net.kyori.adventure.text.format.NamedTextColor;
++import net.kyori.adventure.text.format.TextDecoration;
++import ua.nanit.limbo.connection.ClientConnection;
++import ua.nanit.limbo.protocol.packets.play.PacketBossBarOp;
++import ua.nanit.limbo.protocol.packets.play.PacketChatMessage;
++import ua.nanit.limbo.protocol.packets.play.PacketTitleSetSubTitle;
++import ua.nanit.limbo.protocol.packets.play.PacketTitleSetTitle;
++import ua.nanit.limbo.protocol.packets.play.PacketTitleTimes;
++import ua.nanit.limbo.protocol.packets.play.PacketTransfer;
++import ua.nanit.limbo.protocol.registry.State;
++import ua.nanit.limbo.protocol.registry.Version;
++
++import java.io.BufferedReader;
++import java.io.InputStreamReader;
++import java.nio.charset.StandardCharsets;
++import java.util.Base64;
++import java.util.Locale;
++import java.util.UUID;
++
++/**
++ * 블록브릿지 대기열: 이 대기실을 띄운 PC 앱(부모 프로세스)이 표준 입력으로 한 줄씩 보낸다. 네트워크 포트는 열지 않는다
++ * (예전 127.0.0.1 제어 포트는 같은 PC 의 아무 프로세스나 붙어 XFER·KICK 을 보낼 수 있었다).
++ *   POS  <키> <순번> <전체> <게이지 0~1>   액션바 순번(1.8+, 1.7 은 채팅) + 보스바 게이지(1.9+) + 화면 가운데 큰 숫자(1.17+)
++ *   XFER <키> <주소> <포트>               자리가 났다: 같은 주소로 다시 접속 (1.20.5+, 그보다 옛 버전·로그인 단계에 붙잡아 둔 새 버전은 '다시 접속' 안내로 끊음)
++ *   KICK <키> <base64 글>                  안내하고 끊기 (옛 버전·대기 취소)
++ * 키 = 닉네임(소문자) + "|" + 접속 주소(소문자)
++ * 표준 입력이 닫히면(PC 앱이 꺼짐) 대기실도 끝낸다 — 고아로 남지 않게.
++ */
++public final class QueueControl {
++    private static final UUID BAR = UUID.fromString("b10cb12d-9e00-4e1e-9a0e-000000000001");
++    private final LimboServer server;
++    private final java.util.Map<ClientConnection, Integer> lastChatPos = new java.util.WeakHashMap<>(); // 1.7 채팅 순번(표준 입력 스레드 하나만 씀)
++    private static volatile boolean enabled; // 대기열 모드(PC 앱이 띄움)일 때만 true
++
++    public static boolean isEnabled() { return enabled; }
++
++    public QueueControl(LimboServer server) { this.server = server; }
++
++    public static String keyOf(ClientConnection c) {
++        String host = String.valueOf(c.getVirtualHost()).split("\0")[0].toLowerCase(Locale.ROOT);
++        if (host.endsWith(".")) host = host.substring(0, host.length() - 1);
++        return String.valueOf(c.getUsername()).toLowerCase(Locale.ROOT) + "|" + host;
++    }
++
++    public void startStdin() {
++        enabled = true;
++        Thread t = new Thread(() -> {
++            try (BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
++                String line;
++                while ((line = in.readLine()) != null) {
++                    try { handle(line.trim()); } catch (Exception e) { Log.debug("queue cmd failed: %s", e.getMessage()); }
++                }
++            } catch (Exception ignored) { }
++            Log.info("Queue control input closed, stopping");
++            System.exit(0);
++        }, "queue-control-stdin");
++        t.setDaemon(true);
++        t.start();
++    }
++
++    private ClientConnection find(String key) {
++        for (ClientConnection c : server.getConnections().getAllConnections()) if (keyOf(c).equals(key)) return c;
++        return null;
++    }
++
++    private void handle(String line) {
++        String[] a = line.split(" ");
++        if (a.length < 2) return;
++        if (a[0].equals("DATA")) { // 블록브릿지: PC 앱이 이 버전 묶음의 데이터를 만들어 둠 → 읽고 붙잡아 둔 접속자를 들여보낸다
++            if (a[1].matches("[0-9_]{1,10}")) server.onDataReady(a[1]);
++            return;
++        }
++        ClientConnection c = find(a[1]);
++        if (c == null || !c.isConnected()) return;
++        Version v = c.getClientVersion();
++        switch (a[0]) {
++            case "POS" -> {
++                // 화면 패킷(액션바·보스바·제목)은 플레이 상태에만 있다. 로그인·설정 단계(붙잡아 둔 새 버전 포함)에 보내면 번호가 없는 빈 패킷이 나가 접속이 깨진다
++                if (c.getState() != State.PLAY) return;
++                int pos = Integer.parseInt(a[2]), total = Integer.parseInt(a[3]);
++                float prog = Math.max(0f, Math.min(1f, Float.parseFloat(a[4])));
++                Component bar = Component.text("대기 " + pos + "번째", NamedTextColor.YELLOW)
++                        .append(Component.text(" · 앞에 " + (pos - 1) + "명 · 기다리는 사람 " + total + "명", NamedTextColor.GRAY));
++                // 액션바(1.8+): 2초마다 오는 POS 로 계속 보인다. 1.7 은 액션바가 없어 순번이 바뀔 때만 채팅으로
++                if (v.moreOrEqual(Version.V1_8)) c.sendPacket(new PacketChatMessage(bar, PacketChatMessage.PositionLegacy.ACTION_BAR, new UUID(0L, 0L)));
++                else if (!Integer.valueOf(pos).equals(lastChatPos.put(c, pos))) c.sendPacket(new PacketChatMessage(bar, PacketChatMessage.PositionLegacy.SYSTEM_MESSAGE, new UUID(0L, 0L)));
++                if (v.moreOrEqual(Version.V1_9)) {
++                    if (!c.isQueueBar()) { c.sendPacket(new PacketBossBarOp(BAR, 0, bar, prog, 1)); c.setQueueBar(true); } // 1 = 초록
++                    else { c.sendPacket(new PacketBossBarOp(BAR, 3, bar, 0, 0)); c.sendPacket(new PacketBossBarOp(BAR, 2, null, prog, 0)); }
++                }
++                if (v.moreOrEqual(Version.V1_17)) {
++                    c.sendPacket(new PacketTitleTimes(0, 20 * 60 * 60, 0));
++                    c.sendPacket(new PacketTitleSetSubTitle(Component.text("자리가 나면 자동으로 들어가요", NamedTextColor.GRAY)));
++                    c.sendPacket(new PacketTitleSetTitle(Component.text(String.valueOf(pos), NamedTextColor.WHITE).decorate(TextDecoration.BOLD)));
++                }
++            }
++            case "XFER" -> {
++                if (v.moreOrEqual(Version.V1_20_5) && c.getState() == State.PLAY) c.sendPacket(new PacketTransfer(a[2], Integer.parseInt(a[3])));
++                else c.disconnect(Component.text("자리가 났어요! 1분 안에 다시 접속해 주세요", NamedTextColor.GREEN));
++            }
++            case "KICK" -> c.disconnect(Component.text(new String(Base64.getDecoder().decode(a[2]), StandardCharsets.UTF_8)));
++            default -> { }
++        }
++    }
++}
+diff --git a/src/main/java/ua/nanit/limbo/server/SessionAuth.java b/src/main/java/ua/nanit/limbo/server/SessionAuth.java
+new file mode 100644
+index 0000000..518e119
+--- /dev/null
++++ b/src/main/java/ua/nanit/limbo/server/SessionAuth.java
+@@ -0,0 +1,131 @@
++/*
++ * BlockBridge addition to NanoLimbo (2026-12), for the BlockBridge waiting room.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++package ua.nanit.limbo.server;
++
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++
++import javax.crypto.Cipher;
++import java.math.BigInteger;
++import java.net.URI;
++import java.net.URLEncoder;
++import java.net.http.HttpClient;
++import java.net.http.HttpRequest;
++import java.net.http.HttpResponse;
++import java.nio.charset.StandardCharsets;
++import java.security.GeneralSecurityException;
++import java.security.KeyPair;
++import java.security.KeyPairGenerator;
++import java.security.MessageDigest;
++import java.time.Duration;
++import java.util.UUID;
++import java.util.concurrent.CompletableFuture;
++import java.util.regex.Pattern;
++
++/**
++ * BlockBridge modification: premium (online-mode) login check for the waiting room, the same way a vanilla server does it
++ * on every version: RSA 1024 key pair → encryption request → shared secret → Mojang session server hasJoined.
++ * Result: VERIFIED (Mojang confirmed the account and its UUID), REJECTED (Mojang answered "not joined" — the name is not this
++ * player's premium account) or UNKNOWN (session server unreachable / slow / rate-limited — the caller lets the player wait
++ * without priority instead of blocking). Nothing is written to disk or logs; the UUID lives only in the connection object.
++ */
++public final class SessionAuth {
++
++    public enum Result { VERIFIED, REJECTED, UNKNOWN }
++
++    public record Outcome(Result result, UUID uuid, String name) {
++    }
++
++    private static final Pattern NAME = Pattern.compile("^[A-Za-z0-9_]{1,16}$");
++    private static final Pattern ID = Pattern.compile("^[0-9a-fA-F]{32}$");
++    private static final KeyPair KEYS = newKeys();
++    private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(4)).followRedirects(HttpClient.Redirect.NEVER).build();
++    // test hook: the BlockBridge tests point this at a fake session server. Default: Mojang.
++    private static final String BASE = System.getenv().getOrDefault("BB_LIMBO_SESSION_URL", "https://sessionserver.mojang.com").replaceAll("/+$", "");
++
++    private SessionAuth() {
++    }
++
++    private static KeyPair newKeys() {
++        try {
++            KeyPairGenerator g = KeyPairGenerator.getInstance("RSA");
++            g.initialize(1024);
++            return g.generateKeyPair();
++        } catch (GeneralSecurityException e) {
++            throw new IllegalStateException(e);
++        }
++    }
++
++    public static byte[] publicKey() {
++        return KEYS.getPublic().getEncoded();
++    }
++
++    public static byte[] decrypt(byte[] data) throws GeneralSecurityException {
++        Cipher c = Cipher.getInstance("RSA/ECB/PKCS1Padding");
++        c.init(Cipher.DECRYPT_MODE, KEYS.getPrivate());
++        return c.doFinal(data);
++    }
++
++    /** Minecraft's serverId hash: SHA-1(serverId "" + shared secret + public key), printed as a signed hex number. */
++    public static String serverHash(byte[] secret) {
++        try {
++            MessageDigest d = MessageDigest.getInstance("SHA-1");
++            d.update(secret);
++            d.update(publicKey());
++            return new BigInteger(d.digest()).toString(16);
++        } catch (GeneralSecurityException e) {
++            throw new IllegalStateException(e);
++        }
++    }
++
++    /** Asks the session server once, retrying once on a network error or server error. Never completes exceptionally. */
++    public static CompletableFuture<Outcome> hasJoined(String username, String hash) {
++        return ask(username, hash).thenCompose((o) -> o.result() == Result.UNKNOWN ? ask(username, hash) : CompletableFuture.completedFuture(o));
++    }
++
++    private static CompletableFuture<Outcome> ask(String username, String hash) {
++        URI uri = URI.create(BASE + "/session/minecraft/hasJoined?username=" + URLEncoder.encode(username, StandardCharsets.UTF_8) + "&serverId=" + URLEncoder.encode(hash, StandardCharsets.UTF_8));
++        HttpRequest req = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(5)).header("User-Agent", "BlockBridge-Limbo").GET().build();
++        return HTTP.sendAsync(req, HttpResponse.BodyHandlers.ofString()).handle((res, err) -> {
++            if (err != null || res == null) {
++                return new Outcome(Result.UNKNOWN, null, null);
++            }
++            if (res.statusCode() == 204) {
++                return new Outcome(Result.REJECTED, null, null);
++            }
++            if (res.statusCode() != 200) {
++                return new Outcome(Result.UNKNOWN, null, null);
++            }
++            try {
++                String body = res.body();
++                if (body == null || body.isBlank()) {
++                    return new Outcome(Result.REJECTED, null, null);
++                }
++                JsonObject j = JsonParser.parseString(body).getAsJsonObject();
++                String id = j.get("id").getAsString(), name = j.get("name").getAsString();
++                if (!ID.matcher(id).matches() || !NAME.matcher(name).matches()) {
++                    return new Outcome(Result.UNKNOWN, null, null);
++                }
++                UUID uuid = new UUID(Long.parseUnsignedLong(id.substring(0, 16), 16), Long.parseUnsignedLong(id.substring(16), 16));
++                return new Outcome(Result.VERIFIED, uuid, name);
++            } catch (RuntimeException e) {
++                return new Outcome(Result.UNKNOWN, null, null);
++            }
++        });
++    }
++}
+diff --git a/src/main/java/ua/nanit/limbo/world/DimensionRegistry.java b/src/main/java/ua/nanit/limbo/world/DimensionRegistry.java
+index a5fa8b6..af7d730 100644
+--- a/src/main/java/ua/nanit/limbo/world/DimensionRegistry.java
++++ b/src/main/java/ua/nanit/limbo/world/DimensionRegistry.java
+@@ -13,6 +13,11 @@
+  *
+  * You should have received a copy of the GNU General Public License
+  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ *
++ * Modified by BlockBridge (2026-12-14): registry data (codec_*.nbt, tags_*.nbt) is no longer bundled in the jar.
++ * It is read from a data folder (env BB_LIMBO_DATA) that the BlockBridge PC app fills on the player's PC from the
++ * official Mojang server jar of that version (see LimboDataGen). 1.16-1.16.1 use our own single dimension (built in).
++ * Versions whose data is missing are held in the login stage until the app has made it (DATA command, reload()).
+  */
+ 
+ package ua.nanit.limbo.world;
+@@ -29,138 +34,191 @@ import ua.nanit.limbo.server.data.NamespacedKey;
+ 
+ import java.io.IOException;
+ import java.io.InputStream;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.Paths;
+ import java.util.*;
++import java.util.concurrent.ConcurrentHashMap;
+ import java.util.function.BiFunction;
+ 
+ @RequiredArgsConstructor
+ @Getter
+ public final class DimensionRegistry {
+ 
++    /** How the PC app makes a group's data: JAR = read data/minecraft/** from the server jar, REPORTS = run Mojang's data generator (--reports). */
++    public enum Source { JAR, REPORTS }
++
++    /**
++     * One data group = the protocol range that shares one codec. mojangId = the official release whose server jar the app reads.
++     * registries = the synchronized registries sent to the client (names only); hasTags = 1.20.5+ also sends tags of these registries.
++     */
++    public record Group(String id, Version from, String mojangId, Source source, List<String> registries, boolean hasTags) { }
++
++    private static final List<String> R_1_16_2 = List.of("dimension_type", "worldgen/biome");
++    private static final List<String> R_1_19 = List.of("chat_type", "dimension_type", "worldgen/biome");
++    private static final List<String> R_1_19_4 = List.of("chat_type", "damage_type", "dimension_type", "trim_material", "trim_pattern", "worldgen/biome");
++    private static final List<String> R_1_20_5 = plus(R_1_19_4, "banner_pattern", "wolf_variant");
++    private static final List<String> R_1_21 = plus(R_1_20_5, "enchantment", "jukebox_song", "painting_variant");
++    private static final List<String> R_1_21_2 = plus(R_1_21, "instrument");
++    private static final List<String> R_1_21_5 = plus(R_1_21_2, "cat_variant", "chicken_variant", "cow_variant", "frog_variant", "pig_variant",
++            "test_environment", "test_instance", "wolf_sound_variant");
++    private static final List<String> R_1_21_6 = plus(R_1_21_5, "dialog");
++    private static final List<String> R_1_21_11 = plus(R_1_21_6, "timeline", "zombie_nautilus_variant");
++    private static final List<String> R_26_1 = plus(R_1_21_11, "cat_sound_variant", "chicken_sound_variant", "cow_sound_variant", "pig_sound_variant", "world_clock");
++    private static final List<String> R_26_2 = plus(R_26_1, "sulfur_cube_archetype");
++    private static final List<String> R_26_3 = plus(R_26_2, "block_transformer", "decorated_pot_pattern");
++    private static final List<String> R_26_4 = plus(R_26_3, "block_sound_set", "dispense_behavior", "worldgen/block_state_provider");
++
++    /** Newest first. A version uses the first group whose 'from' it reaches. 1.16-1.16.1 and older use the built-in codec (no group). */
++    public static final List<Group> GROUPS = List.of(
++            new Group("26_4", Version.V26_4, "26.4", Source.JAR, R_26_4, true),
++            new Group("26_3", Version.V26_3, "26.3", Source.JAR, R_26_3, true),
++            new Group("26_2", Version.V26_2, "26.2", Source.JAR, R_26_2, true),
++            new Group("26_1", Version.V26_1, "26.1.2", Source.JAR, R_26_1, true),
++            new Group("1_21_11", Version.V1_21_11, "1.21.11", Source.JAR, R_1_21_11, true),
++            new Group("1_21_9", Version.V1_21_9, "1.21.10", Source.JAR, R_1_21_6, true),
++            new Group("1_21_7", Version.V1_21_7, "1.21.8", Source.JAR, R_1_21_6, true),
++            new Group("1_21_6", Version.V1_21_6, "1.21.6", Source.JAR, R_1_21_6, true),
++            new Group("1_21_5", Version.V1_21_5, "1.21.5", Source.JAR, R_1_21_5, true),
++            new Group("1_21_4", Version.V1_21_4, "1.21.4", Source.JAR, R_1_21_2, true),
++            new Group("1_21_2", Version.V1_21_2, "1.21.3", Source.JAR, R_1_21_2, true),
++            new Group("1_21", Version.V1_21, "1.21.1", Source.JAR, R_1_21, true),
++            new Group("1_20_5", Version.V1_20_5, "1.20.6", Source.JAR, R_1_20_5, true),
++            new Group("1_20", Version.V1_20, "1.20.4", Source.JAR, R_1_19_4, false),
++            new Group("1_19_4", Version.V1_19_4, "1.19.4", Source.JAR, R_1_19_4, false),
++            new Group("1_19_1", Version.V1_19_1, "1.19.2", Source.REPORTS, R_1_19, false),
++            new Group("1_19", Version.V1_19, "1.19", Source.REPORTS, R_1_19, false),
++            new Group("1_18_2", Version.V1_18_2, "1.18.2", Source.REPORTS, R_1_16_2, false),
++            new Group("1_17", Version.V1_17, "1.17.1", Source.REPORTS, R_1_16_2, false),
++            new Group("1_16_2", Version.V1_16_2, "1.16.5", Source.REPORTS, R_1_16_2, false)
++    );
++
++    private static List<String> plus(List<String> base, String... more) {
++        List<String> all = new ArrayList<>(base);
++        all.addAll(Arrays.asList(more));
++        Collections.sort(all);
++        return List.copyOf(all);
++    }
++
+     private final LimboServer server;
+ 
+-    private CompoundBinaryTag codec_1_16;
+-    private CompoundBinaryTag codec_1_16_2;
+-    private CompoundBinaryTag codec_1_17;
+-    private CompoundBinaryTag codec_1_18_2;
+-    private CompoundBinaryTag codec_1_19;
+-    private CompoundBinaryTag codec_1_19_1;
+-    private CompoundBinaryTag codec_1_19_4;
+-    private CompoundBinaryTag codec_1_20;
+-    private CompoundBinaryTag codec_1_20_5;
+-    private CompoundBinaryTag codec_1_21;
+-    private CompoundBinaryTag codec_1_21_2;
+-    private CompoundBinaryTag codec_1_21_4;
+-    private CompoundBinaryTag codec_1_21_5;
+-    private CompoundBinaryTag codec_1_21_6;
+-    private CompoundBinaryTag codec_1_21_7;
+-    private CompoundBinaryTag codec_1_21_9;
+-    private CompoundBinaryTag codec_1_21_11;
+-    private CompoundBinaryTag codec_26_1;
+-    private CompoundBinaryTag codec_26_2;
+-    private CompoundBinaryTag codec_26_3;
+-
+-    private CompoundBinaryTag tags_1_20_5;
+-    private CompoundBinaryTag tags_1_21;
+-    private CompoundBinaryTag tags_1_21_2;
+-    private CompoundBinaryTag tags_1_21_4;
+-    private CompoundBinaryTag tags_1_21_5;
+-    private CompoundBinaryTag tags_1_21_6;
+-    private CompoundBinaryTag tags_1_21_7;
+-    private CompoundBinaryTag tags_1_21_9;
+-    private CompoundBinaryTag tags_1_21_11;
+-    private CompoundBinaryTag tags_26_1;
+-    private CompoundBinaryTag tags_26_2;
+-    private CompoundBinaryTag tags_26_3;
+-
+-    public void load() throws IOException {
+-        codec_1_16 = readCompoundBinaryTag("/dimension/codec_1_16.nbt");
+-        codec_1_16_2 = readCompoundBinaryTag("/dimension/codec_1_16_2.nbt");
+-        codec_1_17 = readCompoundBinaryTag("/dimension/codec_1_17.nbt");
+-        codec_1_18_2 = readCompoundBinaryTag("/dimension/codec_1_18_2.nbt");
+-        codec_1_19 = readCompoundBinaryTag("/dimension/codec_1_19.nbt");
+-        codec_1_19_1 = readCompoundBinaryTag("/dimension/codec_1_19_1.nbt");
+-        codec_1_19_4 = readCompoundBinaryTag("/dimension/codec_1_19_4.nbt");
+-        codec_1_20 = readCompoundBinaryTag("/dimension/codec_1_20.nbt");
+-        codec_1_20_5 = readCompoundBinaryTag("/dimension/codec_1_20_5.nbt");
+-        codec_1_21 = readCompoundBinaryTag("/dimension/codec_1_21.nbt");
+-        codec_1_21_2 = readCompoundBinaryTag("/dimension/codec_1_21_2.nbt");
+-        codec_1_21_4 = readCompoundBinaryTag("/dimension/codec_1_21_4.nbt");
+-        codec_1_21_5 = readCompoundBinaryTag("/dimension/codec_1_21_5.nbt");
+-        codec_1_21_6 = readCompoundBinaryTag("/dimension/codec_1_21_6.nbt");
+-        codec_1_21_7 = readCompoundBinaryTag("/dimension/codec_1_21_7.nbt");
+-        codec_1_21_9 = readCompoundBinaryTag("/dimension/codec_1_21_9.nbt");
+-        codec_1_21_11 = readCompoundBinaryTag("/dimension/codec_1_21_11.nbt");
+-        codec_26_1 = readCompoundBinaryTag("/dimension/codec_26_1.nbt");
+-        codec_26_2 = readCompoundBinaryTag("/dimension/codec_26_2.nbt");
+-        codec_26_3 = readCompoundBinaryTag("/dimension/codec_26_3.nbt");
+-
+-        tags_1_20_5 = readCompoundBinaryTag("/dimension/tags_1_20_5.nbt");
+-        tags_1_21 = readCompoundBinaryTag("/dimension/tags_1_21.nbt");
+-        tags_1_21_2 = readCompoundBinaryTag("/dimension/tags_1_21_2.nbt");
+-        tags_1_21_4 = readCompoundBinaryTag("/dimension/tags_1_21_4.nbt");
+-        tags_1_21_5 = readCompoundBinaryTag("/dimension/tags_1_21_5.nbt");
+-        tags_1_21_6 = readCompoundBinaryTag("/dimension/tags_1_21_6.nbt");
+-        tags_1_21_7 = readCompoundBinaryTag("/dimension/tags_1_21_7.nbt");
+-        tags_1_21_9 = readCompoundBinaryTag("/dimension/tags_1_21_9.nbt");
+-        tags_1_21_11 = readCompoundBinaryTag("/dimension/tags_1_21_11.nbt");
+-        tags_26_1 = readCompoundBinaryTag("/dimension/tags_26_1.nbt");
+-        tags_26_2 = readCompoundBinaryTag("/dimension/tags_26_2.nbt");
+-        tags_26_3 = readCompoundBinaryTag("/dimension/tags_26_3.nbt");
++    private final CompoundBinaryTag codec_1_16 = ownCodec_1_16();
++    private final Map<String, CompoundBinaryTag> codecs = new ConcurrentHashMap<>();
++    private final Map<String, CompoundBinaryTag> tags = new ConcurrentHashMap<>();
++
++    /** null when the version needs no data group (1.16.1 and older use the built-in codec). */
++    @Nullable
++    public static Group groupOf(@NonNull Version version) {
++        if (version.less(Version.V1_16_2)) {
++            return null;
++        }
++        for (Group g : GROUPS) {
++            if (version.moreOrEqual(g.from())) {
++                return g;
++            }
++        }
++        return null;
+     }
+ 
+-    @NonNull
+-    private CompoundBinaryTag readCompoundBinaryTag(@NonNull String resPath) throws IOException {
+-        try (InputStream in = this.server.getClass().getResourceAsStream(resPath)) {
+-            if (in == null) {
+-                throw new IllegalStateException("Input stream is null!");
++    public static Group groupById(String id) {
++        for (Group g : GROUPS) {
++            if (g.id().equals(id)) {
++                return g;
++            }
++        }
++        return null;
++    }
++
++    public static Path dataDir() {
++        String dir = System.getenv("BB_LIMBO_DATA");
++        return Paths.get(dir == null || dir.isBlank() ? "data" : dir);
++    }
++
++    public void load() {
++        for (Group g : GROUPS) {
++            reload(g.id());
++        }
++    }
++
++    /** (Re)reads one group's files. True when its codec (and tags, for 1.20.5+) are now loaded. A broken file counts as missing. */
++    public boolean reload(@NonNull String groupId) {
++        Group g = groupById(groupId);
++        if (g == null) {
++            return false;
++        }
++        try {
++            CompoundBinaryTag codec = readFile(dataDir().resolve("codec_" + g.id() + ".nbt"));
++            CompoundBinaryTag tag = g.hasTags() ? readFile(dataDir().resolve("tags_" + g.id() + ".nbt")) : null;
++            if (codec == null || (g.hasTags() && tag == null) || !isUsable(codec, g)) {
++                return false;
++            }
++            codecs.put(g.id(), codec);
++            if (tag != null) {
++                tags.put(g.id(), tag);
+             }
++            return true;
++        } catch (IOException | RuntimeException e) {
++            return false;
++        }
++    }
++
++    private static boolean isUsable(CompoundBinaryTag codec, Group g) {
++        for (String r : g.registries()) {
++            if (!(codec.get("minecraft:" + r) instanceof CompoundBinaryTag)) {
++                return false;
++            }
++        }
++        return codec.getCompound("minecraft:dimension_type").getList("value").size() > 0;
++    }
++
++    @Nullable
++    private static CompoundBinaryTag readFile(Path p) throws IOException {
++        if (!Files.isRegularFile(p)) {
++            return null;
++        }
++        try (InputStream in = Files.newInputStream(p)) {
+             return BinaryTagIO.unlimitedReader().read(in, BinaryTagIO.Compression.GZIP);
+         }
+     }
+ 
++    /** True when this version can be played now (its data group is loaded, or it needs none). */
++    public boolean hasData(@NonNull Version version) {
++        Group g = groupOf(version);
++        return g == null || codecs.containsKey(g.id());
++    }
++
++    /** Our own values for 1.16-1.16.1: one dimension, the end (no Mojang data needed). */
++    private static CompoundBinaryTag ownCodec_1_16() {
++        CompoundBinaryTag end = CompoundBinaryTag.builder()
++                .putString("name", "minecraft:the_end")
++                .putByte("piglin_safe", (byte) 0)
++                .putByte("natural", (byte) 0)
++                .putFloat("ambient_light", 0.0F)
++                .putString("infiniburn", "minecraft:infiniburn_end")
++                .putByte("respawn_anchor_works", (byte) 0)
++                .putByte("has_skylight", (byte) 0)
++                .putByte("bed_works", (byte) 0)
++                .putLong("fixed_time", 6000L)
++                .putByte("has_raids", (byte) 1)
++                .putInt("logical_height", 256)
++                .putByte("shrunk", (byte) 0)
++                .putByte("ultrawarm", (byte) 0)
++                .putByte("has_ceiling", (byte) 0)
++                .build();
++        return CompoundBinaryTag.builder().put("dimension", ListBinaryTag.listBinaryTag(BinaryTagTypes.COMPOUND, List.of(end))).build();
++    }
++
++    /** Codec for this version. Missing data → the built-in codec (only used to pre-build packets; such clients are held in login). */
+     @NonNull
+     private CompoundBinaryTag getRegistryByVersion(@NonNull Version version) {
+-        if (version.moreOrEqual(Version.V26_3)) {
+-            return this.codec_26_3;
+-        } else if (version.moreOrEqual(Version.V26_2)) {
+-            return this.codec_26_2;
+-        } else if (version.moreOrEqual(Version.V26_1)) {
+-            return this.codec_26_1;
+-        } else if (version.moreOrEqual(Version.V1_21_11)) {
+-            return this.codec_1_21_11;
+-        } else if (version.equals(Version.V1_21_9)) {
+-            return this.codec_1_21_9;
+-        } else if (version.equals(Version.V1_21_7)) {
+-            return this.codec_1_21_7;
+-        } else if (version.equals(Version.V1_21_6)) {
+-            return this.codec_1_21_6;
+-        } else if (version.equals(Version.V1_21_5)) {
+-            return this.codec_1_21_5;
+-        } else if (version.equals(Version.V1_21_4)) {
+-            return this.codec_1_21_4;
+-        } else if (version.equals(Version.V1_21_2)) {
+-            return this.codec_1_21_2;
+-        } else if (version.equals(Version.V1_21)) {
+-            return this.codec_1_21;
+-        } else if (version.equals(Version.V1_20_5)) {
+-            return this.codec_1_20_5;
+-        } else if (version.moreOrEqual(Version.V1_20)) {
+-            return this.codec_1_20;
+-        } else if (version.equals(Version.V1_19_4)) {
+-            return this.codec_1_19_4;
+-        } else if (version.moreOrEqual(Version.V1_19_1)) {
+-            return this.codec_1_19_1;
+-        } else if (version.equals(Version.V1_19)) {
+-            return this.codec_1_19;
+-        } else if (version.equals(Version.V1_18_2)) {
+-            return this.codec_1_18_2;
+-        } else if (version.moreOrEqual(Version.V1_17)) {
+-            return this.codec_1_17;
+-        } else if (version.moreOrEqual(Version.V1_16_2)) {
+-            return this.codec_1_16_2;
+-        } else {
+-            return this.codec_1_16;
+-        }
++        Group g = groupOf(version);
++        CompoundBinaryTag codec = g == null ? null : codecs.get(g.id());
++        return codec == null ? this.codec_1_16 : codec;
++    }
++
++    @NonNull
++    public CompoundBinaryTag getCodec_1_20() {
++        return getRegistryByVersion(Version.V1_20);
+     }
+ 
+     @Nullable
+@@ -224,11 +282,12 @@ public final class DimensionRegistry {
+         return function.apply(0, defaultDimension);
+     }
+ 
++    /** 1.20.5+ registry packets, only for versions whose data is loaded. */
+     @NonNull
+     public Map<Version, List<MetadataWriter>> createPerVersionRegistries() {
+         Map<Version, List<MetadataWriter>> perVersionRegistry = new EnumMap<>(Version.class);
+         for (Version version : Version.values()) {
+-            if (version.less(Version.V1_20_5)) {
++            if (version.less(Version.V1_20_5) || version.equals(Version.UNDEFINED) || !hasData(version)) {
+                 continue;
+             }
+ 
+@@ -280,33 +339,12 @@ public final class DimensionRegistry {
+         };
+     }
+ 
++    /** Tags for 1.20.5+ (only the synchronized data registries; empty when the data is missing). */
+     @NonNull
+     public Map<String, Map<String, List<Integer>>> createUpdateTags(@NonNull Version version) {
+-        if (version.moreOrEqual(Version.V26_3)) {
+-            return parseUpdateTags(this.tags_26_3);
+-        } else if (version.moreOrEqual(Version.V26_2)) {
+-            return parseUpdateTags(this.tags_26_2);
+-        } else if (version.moreOrEqual(Version.V26_1)) {
+-            return parseUpdateTags(this.tags_26_1);
+-        } else if (version.moreOrEqual(Version.V1_21_11)) {
+-            return parseUpdateTags(this.tags_1_21_11);
+-        } else if (version.equals(Version.V1_21_9)) {
+-            return parseUpdateTags(this.tags_1_21_9);
+-        } else if (version.equals(Version.V1_21_7)) {
+-            return parseUpdateTags(this.tags_1_21_7);
+-        } else if (version.equals(Version.V1_21_6)) {
+-            return parseUpdateTags(this.tags_1_21_6);
+-        } else if (version.equals(Version.V1_21_5)) {
+-            return parseUpdateTags(this.tags_1_21_5);
+-        } else if (version.equals(Version.V1_21_4)) {
+-            return parseUpdateTags(this.tags_1_21_4);
+-        } else if (version.equals(Version.V1_21_2)) {
+-            return parseUpdateTags(this.tags_1_21_2);
+-        } else if (version.equals(Version.V1_21)) {
+-            return parseUpdateTags(this.tags_1_21);
+-        } else {
+-            return parseUpdateTags(this.tags_1_20_5);
+-        }
++        Group g = groupOf(version);
++        CompoundBinaryTag t = g == null ? null : this.tags.get(g.id());
++        return t == null ? new HashMap<>() : parseUpdateTags(t);
+     }
+ 
+     @NonNull
+diff --git a/src/main/java/ua/nanit/limbo/world/LimboDataGen.java b/src/main/java/ua/nanit/limbo/world/LimboDataGen.java
+new file mode 100644
+index 0000000..1f8ab62
+--- /dev/null
++++ b/src/main/java/ua/nanit/limbo/world/LimboDataGen.java
+@@ -0,0 +1,458 @@
++/*
++ * BlockBridge addition to NanoLimbo (GPL-3.0-or-later), 2026-12-14.
++ *
++ * Makes the waiting room's registry data on the player's own PC, from the official Mojang server jar that the
++ * BlockBridge app downloaded there (Mojang URL + sha1 check). Nothing from Mojang is shipped with BlockBridge.
++ *
++ *   java -cp NanoLimbo.jar ua.nanit.limbo.world.LimboDataGen <group> <server.jar> <reportsDir|-> <outDir>
++ *
++ * JAR groups (1.19.4+): reads data/minecraft/<registry>/**.json (and data/minecraft/tags/<registry>/**.json for 1.20.5+)
++ * from the jar (the bundled inner jar for 1.18+ jars). REPORTS groups (1.16.2-1.19.2): the app first runs Mojang's data
++ * generator (--reports) and passes its reports folder. 1.16.2-1.17.1 reports have no dimension types, so those groups get
++ * our own single dimension (the end). Writes codec_<group>.nbt (and tags_<group>.nbt) in the same format the waiting room
++ * reads (gzip NBT: {"minecraft:<registry>": {type, value: [{name, id, element}]}}), entries sorted by name, ids in order.
++ * Server-only fields (biome generation settings, trim pattern decal) are dropped: the client does not use them.
++ */
++
++package ua.nanit.limbo.world;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++import com.google.gson.JsonPrimitive;
++import net.kyori.adventure.nbt.*;
++
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.math.BigDecimal;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.*;
++import java.util.*;
++import java.util.stream.Stream;
++import java.util.zip.ZipEntry;
++import java.util.zip.ZipFile;
++import java.util.zip.ZipInputStream;
++
++public final class LimboDataGen {
++
++    private static final long MAX_ENTRY = 4L << 20; // one JSON file
++    private static final long MAX_TOTAL = 256L << 20; // everything we keep in memory
++
++    /** Fields the server uses for world generation only. The client's network codec does not have them. */
++    private static final Set<String> BIOME_SERVER_ONLY = Set.of("carvers", "features", "spawners", "spawn_costs", "creature_spawn_probability",
++            "surface_builder", "starts", "player_spawn_friendly");
++
++    private static Set<String> serverOnly(DimensionRegistry.Group g, String reg) {
++        if (reg.equals("worldgen/biome")) {
++            return BIOME_SERVER_ONLY;
++        }
++        if (reg.equals("trim_pattern") && g.from().less(ua.nanit.limbo.protocol.registry.Version.V1_20_5)) {
++            return Set.of("decal"); // synced from 1.20.5
++        }
++        if (reg.endsWith("_variant")) {
++            return Set.of("spawn_conditions"); // 1.21.5+ mob variants: where they spawn is server-only
++        }
++        return Set.of();
++    }
++
++    /** 1.21.11+ environment attributes: of the gameplay ones only these are sent to the client (the rest are server-only). */
++    private static final Set<String> SYNCED_GAMEPLAY = Set.of("minecraft:gameplay/creaking_active", "minecraft:gameplay/fast_lava",
++            "minecraft:gameplay/piglins_zombify", "minecraft:gameplay/sky_light_level", "minecraft:gameplay/water_evaporates");
++
++    /** Removes server-only gameplay attributes. Returns true when this object had some and is now empty (the caller drops it, like the network codec). */
++    private static boolean dropServerAttributes(JsonElement j) {
++        if (j.isJsonObject()) {
++            JsonObject o = j.getAsJsonObject();
++            boolean hasRemoved = o.keySet().removeIf(k -> k.startsWith("minecraft:gameplay/") && !SYNCED_GAMEPLAY.contains(k));
++            o.keySet().removeIf(k -> dropServerAttributes(o.get(k)));
++            return hasRemoved && o.size() == 0;
++        }
++        if (j.isJsonArray()) {
++            for (JsonElement e : j.getAsJsonArray()) {
++                dropServerAttributes(e);
++            }
++        }
++        return false;
++    }
++
++    /**
++     * 1.19-1.19.2 chat types: ids follow the game's registration order, not names. The waiting room sends system and
++     * action bar text by chat type id on 1.19 (1 = system, 2 = game_info), so these orders are fixed here (names only).
++     */
++    private static final Map<String, List<String>> FIXED_ORDER = Map.of(
++            "1_19", List.of("chat", "system", "game_info", "say_command", "msg_command", "team_msg_command", "emote_command", "tellraw_command"),
++            "1_19_1", List.of("chat", "say_command", "msg_command_incoming", "msg_command_outgoing", "team_msg_command_incoming",
++                    "team_msg_command_outgoing", "emote_command")
++    );
++
++    private LimboDataGen() { }
++
++    public static void main(String[] args) {
++        if (args.length != 4) {
++            System.err.println("usage: LimboDataGen <group> <server.jar> <reportsDir|-> <outDir>");
++            System.exit(2);
++        }
++        try {
++            run(args[0], Paths.get(args[1]), args[2].equals("-") ? null : Paths.get(args[2]), Paths.get(args[3]));
++            System.out.println("BB_LIMBO_DATA_OK " + args[0]);
++        } catch (Exception e) {
++            System.err.println("BB_LIMBO_DATA_FAIL " + e.getClass().getSimpleName() + ": " + e.getMessage());
++            System.exit(1);
++        }
++    }
++
++    public static void run(String groupId, Path serverJar, Path reports, Path outDir) throws IOException {
++        DimensionRegistry.Group g = DimensionRegistry.groupById(groupId);
++        if (g == null) {
++            throw new IOException("unknown group " + groupId);
++        }
++        Map<String, byte[]> files; // "minecraft/<registry>/<name>.json" or "tags/<registry>/<name>.json" → bytes
++        if (g.source() == DimensionRegistry.Source.JAR) {
++            files = readJar(serverJar, g);
++        } else {
++            if (reports == null) {
++                throw new IOException("reports folder needed for " + groupId);
++            }
++            files = readReports(reports, g);
++        }
++
++        CompoundBinaryTag.Builder codec = CompoundBinaryTag.builder();
++        Map<String, Map<String, Integer>> ids = new HashMap<>();
++        for (String reg : g.registries()) {
++            TreeMap<String, byte[]> entries = new TreeMap<>();
++            String pre = "minecraft/" + reg + "/";
++            for (Map.Entry<String, byte[]> f : files.entrySet()) {
++                if (f.getKey().startsWith(pre)) {
++                    entries.put("minecraft:" + f.getKey().substring(pre.length(), f.getKey().length() - 5), f.getValue());
++                }
++            }
++            if (entries.isEmpty() && reg.equals("dimension_type") && (g.id().equals("1_16_2") || g.id().equals("1_17"))) {
++                codec.put("minecraft:" + reg, registry(reg, List.of(ownEnd(g.id().equals("1_17")))));
++                ids.put(reg, Map.of("minecraft:the_end", 0));
++                continue;
++            }
++            if (entries.isEmpty() && reg.equals("dimension_type")) {
++                throw new IOException("no entries for " + reg);
++            }
++            List<CompoundBinaryTag> values = new ArrayList<>();
++            Map<String, Integer> regIds = new HashMap<>();
++            int id = 0;
++            List<Map.Entry<String, byte[]>> ordered = new ArrayList<>(entries.entrySet());
++            List<String> fixed = reg.equals("chat_type") ? FIXED_ORDER.get(g.id()) : null;
++            if (fixed != null) {
++                ordered.sort(Comparator.comparingInt((Map.Entry<String, byte[]> e) -> {
++                    int i = fixed.indexOf(e.getKey().substring("minecraft:".length()));
++                    return i < 0 ? Integer.MAX_VALUE : i;
++                }));
++            }
++            for (Map.Entry<String, byte[]> e : ordered) {
++                JsonElement json = JsonParser.parseString(new String(e.getValue(), StandardCharsets.UTF_8));
++                if (json.isJsonObject()) {
++                    Set<String> drop = serverOnly(g, reg);
++                    for (String k : drop) {
++                        json.getAsJsonObject().remove(k);
++                    }
++                    dropServerAttributes(json);
++                }
++                values.add(CompoundBinaryTag.builder()
++                        .putString("name", e.getKey())
++                        .putInt("id", id)
++                        .put("element", toNbt(json))
++                        .build());
++                regIds.put(e.getKey(), id++);
++            }
++            ids.put(reg, regIds);
++            codec.put("minecraft:" + reg, registry(reg, values));
++        }
++
++        Files.createDirectories(outDir);
++        write(outDir.resolve("codec_" + g.id() + ".nbt"), codec.build());
++        if (g.hasTags()) {
++            write(outDir.resolve("tags_" + g.id() + ".nbt"), tags(files, g, ids));
++        }
++    }
++
++    private static CompoundBinaryTag registry(String reg, List<CompoundBinaryTag> values) {
++        return CompoundBinaryTag.builder()
++                .putString("type", "minecraft:" + reg)
++                .put("value", ListBinaryTag.listBinaryTag(BinaryTagTypes.COMPOUND, new ArrayList<>(values)))
++                .build();
++    }
++
++    /** Our own dimension for 1.16.2-1.17.1 (their reports have no dimension types). */
++    private static CompoundBinaryTag ownEnd(boolean hasHeight) {
++        CompoundBinaryTag.Builder e = CompoundBinaryTag.builder()
++                .putByte("piglin_safe", (byte) 0)
++                .putByte("natural", (byte) 0)
++                .putFloat("ambient_light", 0.0F)
++                .putString("infiniburn", "minecraft:infiniburn_end")
++                .putByte("respawn_anchor_works", (byte) 0)
++                .putByte("has_skylight", (byte) 0)
++                .putByte("bed_works", (byte) 0)
++                .putString("effects", "minecraft:the_end")
++                .putLong("fixed_time", 6000L)
++                .putByte("has_raids", (byte) 1)
++                .putInt("logical_height", 256)
++                .putDouble("coordinate_scale", 1.0)
++                .putByte("ultrawarm", (byte) 0)
++                .putByte("has_ceiling", (byte) 0);
++        if (hasHeight) {
++            e.putInt("min_y", 0).putInt("height", 256);
++        }
++        return CompoundBinaryTag.builder().putString("name", "minecraft:the_end").putInt("id", 0).put("element", e.build()).build();
++    }
++
++    /** Tags of the synchronized registries: names resolved to the ids above (nested #tags expanded, optional entries skipped if absent). */
++    private static CompoundBinaryTag tags(Map<String, byte[]> files, DimensionRegistry.Group g, Map<String, Map<String, Integer>> ids) {
++        CompoundBinaryTag.Builder out = CompoundBinaryTag.builder();
++        for (String reg : g.registries()) {
++            Map<String, JsonObject> defs = new TreeMap<>();
++            String pre = "tags/" + reg + "/";
++            for (Map.Entry<String, byte[]> f : files.entrySet()) {
++                if (f.getKey().startsWith(pre)) {
++                    String name = "minecraft:" + f.getKey().substring(pre.length(), f.getKey().length() - 5);
++                    defs.put(name, JsonParser.parseString(new String(f.getValue(), StandardCharsets.UTF_8)).getAsJsonObject());
++                }
++            }
++            if (defs.isEmpty()) {
++                continue;
++            }
++            Map<String, Integer> regIds = ids.getOrDefault(reg, Map.of());
++            CompoundBinaryTag.Builder regTags = CompoundBinaryTag.builder();
++            for (String name : defs.keySet()) {
++                LinkedHashSet<Integer> resolved = new LinkedHashSet<>();
++                resolve(name, defs, regIds, resolved, new HashSet<>());
++                List<IntBinaryTag> list = new ArrayList<>();
++                for (int v : resolved) {
++                    list.add(IntBinaryTag.intBinaryTag(v));
++                }
++                regTags.put(name, list.isEmpty() ? ListBinaryTag.empty() : ListBinaryTag.listBinaryTag(BinaryTagTypes.INT, new ArrayList<>(list)));
++            }
++            out.put("minecraft:" + reg, regTags.build());
++        }
++        return out.build();
++    }
++
++    private static void resolve(String tag, Map<String, JsonObject> defs, Map<String, Integer> regIds, Set<Integer> out, Set<String> seen) {
++        if (!seen.add(tag)) {
++            return;
++        }
++        JsonObject def = defs.get(tag);
++        if (def == null || !def.has("values")) {
++            return;
++        }
++        for (JsonElement v : def.getAsJsonArray("values")) {
++            String ref = v.isJsonObject() ? v.getAsJsonObject().get("id").getAsString() : v.getAsString();
++            if (ref.startsWith("#")) {
++                resolve(full(ref.substring(1)), defs, regIds, out, seen);
++            } else {
++                Integer id = regIds.get(full(ref));
++                if (id != null) {
++                    out.add(id);
++                }
++            }
++        }
++    }
++
++    private static String full(String name) {
++        return name.contains(":") ? name : "minecraft:" + name;
++    }
++
++    /** JSON → NBT. true/false → byte, whole numbers → int (long if larger), others → double, arrays of numbers keep one type. */
++    static BinaryTag toNbt(JsonElement j) {
++        if (j.isJsonObject()) {
++            CompoundBinaryTag.Builder b = CompoundBinaryTag.builder();
++            for (Map.Entry<String, JsonElement> e : j.getAsJsonObject().entrySet()) {
++                if (!e.getValue().isJsonNull()) {
++                    b.put(e.getKey(), toNbt(e.getValue()));
++                }
++            }
++            return b.build();
++        }
++        if (j.isJsonArray()) {
++            JsonArray a = j.getAsJsonArray();
++            if (a.isEmpty()) {
++                return ListBinaryTag.empty();
++            }
++            boolean isAllNumbers = true;
++            boolean hasDecimal = false;
++            for (JsonElement x : a) {
++                if (!(x.isJsonPrimitive() && x.getAsJsonPrimitive().isNumber())) {
++                    isAllNumbers = false;
++                } else if (isDecimal(x.getAsJsonPrimitive())) {
++                    hasDecimal = true;
++                }
++            }
++            List<BinaryTag> items = new ArrayList<>();
++            if (isAllNumbers && hasDecimal) {
++                for (JsonElement x : a) {
++                    items.add(DoubleBinaryTag.doubleBinaryTag(x.getAsDouble()));
++                }
++                return ListBinaryTag.listBinaryTag(BinaryTagTypes.DOUBLE, items);
++            }
++            for (JsonElement x : a) {
++                items.add(toNbt(x));
++            }
++            BinaryTagType<? extends BinaryTag> type = items.get(0).type();
++            for (BinaryTag t : items) {
++                if (t.type() != type) { // mixed (e.g. text and objects): wrap each in a compound the way Mojang's NBT writer does
++                    List<BinaryTag> wrapped = new ArrayList<>();
++                    for (BinaryTag w : items) {
++                        wrapped.add(w instanceof CompoundBinaryTag ? w : CompoundBinaryTag.builder().put("", w).build());
++                    }
++                    return ListBinaryTag.listBinaryTag(BinaryTagTypes.COMPOUND, wrapped);
++                }
++            }
++            return ListBinaryTag.listBinaryTag(type, items);
++        }
++        JsonPrimitive p = j.getAsJsonPrimitive();
++        if (p.isBoolean()) {
++            return ByteBinaryTag.byteBinaryTag((byte) (p.getAsBoolean() ? 1 : 0));
++        }
++        if (p.isNumber()) {
++            if (isDecimal(p)) {
++                return DoubleBinaryTag.doubleBinaryTag(p.getAsDouble());
++            }
++            long v = new BigDecimal(p.getAsString()).longValueExact();
++            return v == (int) v ? IntBinaryTag.intBinaryTag((int) v) : LongBinaryTag.longBinaryTag(v);
++        }
++        return StringBinaryTag.stringBinaryTag(p.getAsString());
++    }
++
++    private static boolean isDecimal(JsonPrimitive p) {
++        String s = p.getAsString();
++        return s.indexOf('.') >= 0 || s.indexOf('e') >= 0 || s.indexOf('E') >= 0;
++    }
++
++    private static void write(Path file, CompoundBinaryTag tag) throws IOException {
++        Path tmp = file.resolveSibling(file.getFileName() + ".part");
++        try (OutputStream out = Files.newOutputStream(tmp)) {
++            BinaryTagIO.writer().write(tag, out, BinaryTagIO.Compression.GZIP);
++        }
++        Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
++    }
++
++    private static boolean isWanted(String path, DimensionRegistry.Group g) {
++        if (!path.endsWith(".json")) {
++            return false;
++        }
++        for (String reg : g.registries()) {
++            if (path.startsWith("minecraft/" + reg + "/") || (g.hasTags() && path.startsWith("tags/" + reg + "/"))) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    /** data/minecraft/** of the server jar (or of its bundled inner jar). Keys: "minecraft/<registry>/..." and "tags/<registry>/...". */
++    private static Map<String, byte[]> readJar(Path serverJar, DimensionRegistry.Group g) throws IOException {
++        Map<String, byte[]> out = new HashMap<>();
++        try (ZipFile zip = new ZipFile(serverJar.toFile())) {
++            ZipEntry inner = null;
++            for (Enumeration<? extends ZipEntry> en = zip.entries(); en.hasMoreElements(); ) {
++                ZipEntry e = en.nextElement();
++                if (e.getName().startsWith("META-INF/versions/") && e.getName().endsWith(".jar")) {
++                    inner = e;
++                    break;
++                }
++            }
++            if (inner != null) {
++                try (ZipInputStream in = new ZipInputStream(zip.getInputStream(inner))) {
++                    long total = 0;
++                    for (ZipEntry e; (e = in.getNextEntry()) != null; ) {
++                        String key = keyOf(e.getName());
++                        if (key != null && isWanted(key, g)) {
++                            byte[] b = readLimited(in);
++                            total += b.length;
++                            if (total > MAX_TOTAL) {
++                                throw new IOException("data too large");
++                            }
++                            out.put(key, b);
++                        }
++                    }
++                }
++            } else {
++                for (Enumeration<? extends ZipEntry> en = zip.entries(); en.hasMoreElements(); ) {
++                    ZipEntry e = en.nextElement();
++                    String key = keyOf(e.getName());
++                    if (key != null && isWanted(key, g)) {
++                        try (InputStream in = zip.getInputStream(e)) {
++                            out.put(key, readLimited(in));
++                        }
++                    }
++                }
++            }
++        }
++        return out;
++    }
++
++    private static String keyOf(String zipName) {
++        if (zipName.startsWith("data/minecraft/tags/")) {
++            return "tags/" + zipName.substring("data/minecraft/tags/".length());
++        }
++        if (zipName.startsWith("data/minecraft/")) {
++            return "minecraft/" + zipName.substring("data/minecraft/".length());
++        }
++        return null;
++    }
++
++    private static byte[] readLimited(InputStream in) throws IOException {
++        ByteArrayOutputStream buf = new ByteArrayOutputStream();
++        byte[] b = new byte[8192];
++        long n = 0;
++        for (int r; (r = in.read(b)) > 0; ) {
++            n += r;
++            if (n > MAX_ENTRY) {
++                throw new IOException("entry too large");
++            }
++            buf.write(b, 0, r);
++        }
++        return buf.toByteArray();
++    }
++
++    /**
++     * Mojang data generator reports: 1.19+ reports/minecraft/<registry>/..., 1.18.2 reports/worldgen/minecraft/<registry>/...,
++     * 1.16.5-1.17.1 reports/biomes/<name>.json (biomes only).
++     */
++    private static Map<String, byte[]> readReports(Path reports, DimensionRegistry.Group g) throws IOException {
++        Map<String, byte[]> out = new HashMap<>();
++        Path base = Files.isDirectory(reports.resolve("minecraft")) ? reports.resolve("minecraft") : reports.resolve("worldgen").resolve("minecraft");
++        if (Files.isDirectory(base)) {
++            collect(base, "minecraft/", g, out);
++        }
++        Path biomes = reports.resolve("biomes");
++        if (Files.isDirectory(biomes)) {
++            Map<String, byte[]> b = new HashMap<>();
++            collect(biomes, "", null, b);
++            for (Map.Entry<String, byte[]> e : b.entrySet()) {
++                out.putIfAbsent("minecraft/worldgen/biome/" + e.getKey(), e.getValue());
++            }
++        }
++        return out;
++    }
++
++    private static void collect(Path base, String prefix, DimensionRegistry.Group g, Map<String, byte[]> out) throws IOException {
++        try (Stream<Path> walk = Files.walk(base)) {
++            for (Path p : (Iterable<Path>) walk::iterator) {
++                if (!Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) {
++                    continue;
++                }
++                String rel = base.relativize(p).toString().replace('\\', '/');
++                String key = prefix + rel;
++                if (g != null && !isWanted(key, g)) {
++                    continue;
++                }
++                if (g == null && !rel.endsWith(".json")) {
++                    continue;
++                }
++                if (Files.size(p) > MAX_ENTRY) {
++                    throw new IOException("entry too large");
++                }
++                out.put(key, Files.readAllBytes(p));
++            }
++        }
++    }
++}
+diff --git a/src/main/resources/logback.xml b/src/main/resources/logback.xml
+index b6df625..1e62d8d 100644
+--- a/src/main/resources/logback.xml
++++ b/src/main/resources/logback.xml
+@@ -1,12 +1,10 @@
+ <?xml version="1.0" encoding="UTF-8" ?>
+ <!DOCTYPE configuration>
+ 
++<!-- Modified by BlockBridge (2026-12): file log appender removed, so player names are never written to disk. -->
+ <configuration>
+     <import class="ch.qos.logback.classic.encoder.PatternLayoutEncoder"/>
+     <import class="ch.qos.logback.core.ConsoleAppender"/>
+-    <import class="ch.qos.logback.core.FileAppender"/>
+-
+-    <timestamp key="bySecond" datePattern="yyyy-MM-dd"/>
+ 
+     <appender name="STDOUT" class="ConsoleAppender">
+         <encoder class="PatternLayoutEncoder">
+@@ -14,17 +12,9 @@
+         </encoder>
+     </appender>
+ 
+-    <appender name="FILE" class="FileAppender">
+-        <file>logs/log-${bySecond}.txt</file>
+-        <immediateFlush>true</immediateFlush>
+-
+-        <encoder class="PatternLayoutEncoder">
+-            <pattern>%d{HH:mm:ss.SSS} %-5level %logger{36} -%kvp- %msg%n</pattern>
+-        </encoder>
+-    </appender>
++    <!-- BlockBridge: no log file. Player names must not be written to disk (they only live in memory while waiting). -->
+ 
+     <root level="info">
+-        <appender-ref ref="FILE"/>
+         <appender-ref ref="STDOUT"/>
+     </root>
+ </configuration>
+\ No newline at end of file
