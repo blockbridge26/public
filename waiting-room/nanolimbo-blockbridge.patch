@@ -1,5 +1,5 @@
 diff --git a/src/main/java/ua/nanit/limbo/connection/ClientConnection.java b/src/main/java/ua/nanit/limbo/connection/ClientConnection.java
-index 38c9037..ca30c45 100644
+index 38c9037..7edcb07 100644
 --- a/src/main/java/ua/nanit/limbo/connection/ClientConnection.java
 +++ b/src/main/java/ua/nanit/limbo/connection/ClientConnection.java
 @@ -13,6 +13,9 @@
@@ -20,7 +20,7 @@ index 38c9037..ca30c45 100644
  import ua.nanit.limbo.protocol.packets.play.PacketDisconnect;
  import ua.nanit.limbo.protocol.packets.play.PacketKeepAlive;
  import ua.nanit.limbo.protocol.registry.State;
-@@ -69,6 +73,38 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+@@ -69,6 +73,39 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
  
      @Setter
      private int velocityLoginMessageId = -1;
@@ -48,10 +48,11 @@ index 38c9037..ca30c45 100644
 +    @Getter
 +    private boolean dataWait; // BlockBridge: logged in, but this version's registry data is not on this PC yet (the app is making it)
 +    private long dataWaitSince; // BlockBridge: when dataWait started (the login screen shows no text, so a long wait is ended with a status message)
++    private static final long DATA_WAIT_DEFAULT_MS = 240_000L; // 느린 PC 의 첫 생성(파이 기준 1.20.5+ 90~195초)보다 길게: 만드는 중에 온 사람을 끊지 않는다
 +    private static final long DATA_WAIT_MAX_MS = dataWaitMaxMs();
 +    private static long dataWaitMaxMs() {
 +        String v = System.getenv("BB_LIMBO_DATA_WAIT_MS"); // test hook only
-+        try { return v == null ? 90_000L : Math.max(1_000L, Long.parseLong(v)); } catch (NumberFormatException e) { return 90_000L; }
++        try { return v == null ? DATA_WAIT_DEFAULT_MS : Math.max(1_000L, Long.parseLong(v)); } catch (NumberFormatException e) { return DATA_WAIT_DEFAULT_MS; }
 +    }
 +    private static final Component DATA_PREPARING = Component.text("이 버전으로 기다릴 준비를 하고 있어요. 대기 순서는 2분 동안 그대로 있으니 잠시 후 다시 접속해 주세요", net.kyori.adventure.text.format.NamedTextColor.YELLOW);
 +    @Getter
@@ -59,7 +60,7 @@ index 38c9037..ca30c45 100644
      private boolean knownPacksReceived;
  
      public ClientConnection(@NonNull Channel channel,
-@@ -148,11 +184,31 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+@@ -148,11 +185,31 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
              return;
          }
  
@@ -94,7 +95,7 @@ index 38c9037..ca30c45 100644
          sendPacket(PacketSnapshots.PACKET_LOGIN_SUCCESS);
  
          // Preparing for configuration mode
-@@ -164,6 +220,115 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+@@ -164,6 +221,115 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
          spawnPlayer();
      }
  
@@ -210,7 +211,7 @@ index 38c9037..ca30c45 100644
      public void spawnPlayer() {
          updateState(State.PLAY);
  
-@@ -282,13 +447,22 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+@@ -282,13 +448,22 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
          String name = getUsername();
          Log.debug("%s kicked: %s", (name != null ? name : this.address), ComponentUtils.toPlainString(reason));
  
@@ -234,7 +235,7 @@ index 38c9037..ca30c45 100644
              PacketLoginDisconnect packetLoginDisconnect = new PacketLoginDisconnect();
              packetLoginDisconnect.setReason(reason);
              packet = packetLoginDisconnect;
-@@ -314,6 +488,17 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+@@ -314,6 +489,17 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
      }
  
      public void sendKeepAlive() {
@@ -252,7 +253,7 @@ index 38c9037..ca30c45 100644
          if (state.equals(State.PLAY)) {
              PacketKeepAlive keepAlive = new PacketKeepAlive();
              keepAlive.setId(ThreadLocalRandom.current().nextLong());
-@@ -345,11 +530,13 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+@@ -345,11 +531,13 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
  
      public void updateState(@NonNull State state) {
          this.state = state;
@@ -1630,7 +1631,7 @@ index ff88114..d68f390 100644
      private static final Map<Integer, Version> VERSION_MAP;
      private static final Version MAX;
 diff --git a/src/main/java/ua/nanit/limbo/server/LimboServer.java b/src/main/java/ua/nanit/limbo/server/LimboServer.java
-index 75a93f7..e25dfd4 100644
+index 75a93f7..e1d4e68 100644
 --- a/src/main/java/ua/nanit/limbo/server/LimboServer.java
 +++ b/src/main/java/ua/nanit/limbo/server/LimboServer.java
 @@ -13,6 +13,9 @@
@@ -1655,7 +1656,7 @@ index 75a93f7..e25dfd4 100644
  
          keepAliveTask = workerGroup.scheduleAtFixedRate(this::broadcastKeepAlive, 0L, 5L, TimeUnit.SECONDS);
  
-@@ -72,14 +78,22 @@ public final class LimboServer {
+@@ -72,14 +78,23 @@ public final class LimboServer {
  
          Log.info("Server started on %s", config.getAddress());
  
@@ -1668,6 +1669,7 @@ index 75a93f7..e25dfd4 100644
 +            System.out.println("BB_LIMBO_PORT " + port);
 +            System.out.flush();
 +            new QueueControl(this).startStdin(); // 표준 입력은 콘솔 명령 대신 대기열 제어 전용
++            announceMissingData();
 +        } else {
 +            commandManager = new CommandManager();
 +            commandManager.registerAll(this);
@@ -1682,7 +1684,7 @@ index 75a93f7..e25dfd4 100644
          TransportType transportType = config.getTransportType();
          if (!transportType.isAvailable()) {
              Log.debug("Transport type " + transportType.name() + " is not available! Using NIO.");
-@@ -94,14 +108,53 @@ public final class LimboServer {
+@@ -94,14 +109,67 @@ public final class LimboServer {
          bossGroup = new MultiThreadIoEventLoopGroup(config.getBossGroupSize(), ioHandlerFactory);
          workerGroup = new MultiThreadIoEventLoopGroup(config.getWorkerGroupSize(), ioHandlerFactory);
  
@@ -1706,6 +1708,20 @@ index 75a93f7..e25dfd4 100644
 +            return;
 +        }
 +        System.out.println("BB_LIMBO_NEED_DATA " + g.id() + " " + g.mojangId() + " " + g.source() + " " + version.getProtocolNumber());
++        System.out.flush();
++    }
++
++    /** BlockBridge: at start, lists the groups with no data so the app can make the ones its Minecraft server takes before anyone waits (newest first). */
++    private void announceMissingData() {
++        for (DimensionRegistry.Group g : dimensionRegistry.missingGroups()) {
++            StringBuilder protocols = new StringBuilder();
++            for (int p : DimensionRegistry.protocolsOf(g)) {
++                protocols.append(protocols.length() == 0 ? "" : ",").append(p);
++            }
++            if (protocols.length() > 0) {
++                System.out.println("BB_LIMBO_PREP_DATA " + g.id() + " " + g.mojangId() + " " + g.source() + " " + protocols);
++            }
++        }
 +        System.out.flush();
 +    }
 +
@@ -2274,7 +2290,7 @@ index 0000000..0ca733d
 +    }
 +}
 diff --git a/src/main/java/ua/nanit/limbo/world/DimensionRegistry.java b/src/main/java/ua/nanit/limbo/world/DimensionRegistry.java
-index a5fa8b6..f34d03c 100644
+index a5fa8b6..5d3c58d 100644
 --- a/src/main/java/ua/nanit/limbo/world/DimensionRegistry.java
 +++ b/src/main/java/ua/nanit/limbo/world/DimensionRegistry.java
 @@ -13,6 +13,11 @@
@@ -2289,7 +2305,7 @@ index a5fa8b6..f34d03c 100644
   */
  
  package ua.nanit.limbo.world;
-@@ -29,138 +34,202 @@ import ua.nanit.limbo.server.data.NamespacedKey;
+@@ -29,138 +34,226 @@ import ua.nanit.limbo.server.data.NamespacedKey;
  
  import java.io.IOException;
  import java.io.InputStream;
@@ -2524,6 +2540,30 @@ index a5fa8b6..f34d03c 100644
          }
      }
  
++    /** BlockBridge: groups whose data is not loaded yet (the app makes these ahead of time when the Minecraft server takes one of their versions). */
++    public List<Group> missingGroups() {
++        List<Group> out = new ArrayList<>();
++        for (Group g : GROUPS) {
++            if (!codecs.containsKey(g.id())) {
++                out.add(g);
++            }
++        }
++        return out;
++    }
++
++    /** BlockBridge: every protocol number this group serves (newest first). */
++    public static List<Integer> protocolsOf(@NonNull Group g) {
++        List<Integer> out = new ArrayList<>();
++        Version[] all = Version.values();
++        for (int i = all.length - 1; i >= 0; i--) {
++            Version v = all[i];
++            if (v.isSupported() && groupOf(v) == g && !out.contains(v.getProtocolNumber())) {
++                out.add(v.getProtocolNumber());
++            }
++        }
++        return out;
++    }
++
 +    /** True when this version can be played now (its data group is loaded, or it needs none). */
 +    public boolean hasData(@NonNull Version version) {
 +        Group g = groupOf(version);
@@ -2606,7 +2646,7 @@ index a5fa8b6..f34d03c 100644
      }
  
      @Nullable
-@@ -224,11 +293,12 @@ public final class DimensionRegistry {
+@@ -224,11 +317,12 @@ public final class DimensionRegistry {
          return function.apply(0, defaultDimension);
      }
  
@@ -2620,7 +2660,7 @@ index a5fa8b6..f34d03c 100644
                  continue;
              }
  
-@@ -280,33 +350,12 @@ public final class DimensionRegistry {
+@@ -280,33 +374,12 @@ public final class DimensionRegistry {
          };
      }
  
