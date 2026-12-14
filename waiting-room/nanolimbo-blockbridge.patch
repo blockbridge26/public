@@ -1,5 +1,5 @@
 diff --git a/src/main/java/ua/nanit/limbo/connection/ClientConnection.java b/src/main/java/ua/nanit/limbo/connection/ClientConnection.java
-index 38c9037..4bea06d 100644
+index 38c9037..ca30c45 100644
 --- a/src/main/java/ua/nanit/limbo/connection/ClientConnection.java
 +++ b/src/main/java/ua/nanit/limbo/connection/ClientConnection.java
 @@ -13,6 +13,9 @@
@@ -20,7 +20,7 @@ index 38c9037..4bea06d 100644
  import ua.nanit.limbo.protocol.packets.play.PacketDisconnect;
  import ua.nanit.limbo.protocol.packets.play.PacketKeepAlive;
  import ua.nanit.limbo.protocol.registry.State;
-@@ -69,6 +73,34 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+@@ -69,6 +73,38 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
  
      @Setter
      private int velocityLoginMessageId = -1;
@@ -36,6 +36,10 @@ index 38c9037..4bea06d 100644
 +    private int bbConnId; // BlockBridge: the app's connection number, echoed in BB_LIMBO_AUTH
 +    @Getter @Setter
 +    private byte[] verifyToken; // BlockBridge: sent in the encryption request, null when no check is pending
++    @Getter @Setter
++    private ua.nanit.limbo.server.LoginKeyExchange keyExchange; // BlockBridge: 26.4+ key packet sent, waiting for the client's key (memory only)
++    private ua.nanit.limbo.server.LoginKeyExchange optionsKeys; // BlockBridge: 26.4+ apply-options sent, keys to switch on when the client answers
++    private Runnable afterOptions; // BlockBridge: what to do once the 26.4+ client has switched encryption on
 +    @Getter @Setter
 +    private boolean verified; // BlockBridge: Mojang confirmed this name is the player's premium account (memory only)
 +    @Getter @Setter
@@ -55,7 +59,7 @@ index 38c9037..4bea06d 100644
      private boolean knownPacksReceived;
  
      public ClientConnection(@NonNull Channel channel,
-@@ -148,11 +180,31 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+@@ -148,11 +184,31 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
              return;
          }
  
@@ -64,8 +68,8 @@ index 38c9037..4bea06d 100644
 -            oldConnection.disconnect(Component.text("You logged in from another location", NamedTextColor.RED));
 +        if (!join()) {
 +            return;
-+        }
-+
+         }
+ 
 +        if (!server.getDimensionRegistry().hasData(clientVersion)) {
 +            // BlockBridge: this version's data is made on this PC on first use. Wait in the login stage (place in the queue is kept)
 +            this.dataWait = true;
@@ -81,16 +85,16 @@ index 38c9037..4bea06d 100644
 +    public void resumeAfterData() {
 +        if (!dataWait || !isConnected() || !state.equals(State.LOGIN) || !server.getDimensionRegistry().hasData(clientVersion)) {
 +            return;
-         }
++        }
 +        this.dataWait = false;
 +        finishLogin();
 +    }
- 
++
 +    private void finishLogin() {
          sendPacket(PacketSnapshots.PACKET_LOGIN_SUCCESS);
  
          // Preparing for configuration mode
-@@ -164,6 +216,73 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+@@ -164,6 +220,115 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
          spawnPlayer();
      }
  
@@ -101,10 +105,52 @@ index 38c9037..4bea06d 100644
 +     */
 +    /** BlockBridge: turns on AES/CFB8 for both directions (after the encryption response), at the head of the pipeline. */
 +    public void enableEncryption(byte[] secret) throws java.security.GeneralSecurityException {
-+        channel.pipeline().addFirst("bb_encrypt", new ua.nanit.limbo.connection.pipeline.CipherCodec.Encoder(
-+                ua.nanit.limbo.connection.pipeline.CipherCodec.cipher(javax.crypto.Cipher.ENCRYPT_MODE, secret)));
-+        channel.pipeline().addFirst("bb_decrypt", new ua.nanit.limbo.connection.pipeline.CipherCodec.Decoder(
-+                ua.nanit.limbo.connection.pipeline.CipherCodec.cipher(javax.crypto.Cipher.DECRYPT_MODE, secret)));
++        enableEncryption(ua.nanit.limbo.connection.pipeline.CipherCodec.cipher(javax.crypto.Cipher.ENCRYPT_MODE, secret),
++                ua.nanit.limbo.connection.pipeline.CipherCodec.cipher(javax.crypto.Cipher.DECRYPT_MODE, secret));
++    }
++
++    private void enableEncryption(javax.crypto.Cipher outbound, javax.crypto.Cipher inbound) {
++        channel.pipeline().addFirst("bb_encrypt", new ua.nanit.limbo.connection.pipeline.CipherCodec.Encoder(outbound));
++        channel.pipeline().addFirst("bb_decrypt", new ua.nanit.limbo.connection.pipeline.CipherCodec.Decoder(inbound));
++    }
++
++    /**
++     * BlockBridge: 26.4+ — asks the client to switch encryption on (apply options), then runs {@code then} once it has answered.
++     * Vanilla order: the client turns decryption on as soon as it reads apply options, so nothing is sent in between; a client that
++     * never answers is closed (10 s for a same-name check, else 30 s), without a message it could no longer read.
++     */
++    public void applyEncryption(ua.nanit.limbo.server.LoginKeyExchange keys, Runnable then) {
++        if (!isConnected()) {
++            return;
++        }
++        this.optionsKeys = keys;
++        this.afterOptions = then;
++        sendPacket(new ua.nanit.limbo.protocol.packets.login.PacketApplyOptions(ua.nanit.limbo.protocol.packets.login.PacketApplyOptions.ENCRYPTION));
++        long wait = verifiedOnly ? 10 : 30;
++        channel.eventLoop().schedule(() -> {
++            if (this.afterOptions == then) {
++                channel.close();
++            }
++        }, wait, java.util.concurrent.TimeUnit.SECONDS);
++    }
++
++    /** BlockBridge: the 26.4+ client switched encryption on (options applied). Returns false if no switch was asked for. */
++    public boolean onOptionsApplied() {
++        ua.nanit.limbo.server.LoginKeyExchange keys = this.optionsKeys;
++        Runnable then = this.afterOptions;
++        this.optionsKeys = null;
++        this.afterOptions = null;
++        if (keys == null || then == null) {
++            return false;
++        }
++        try {
++            enableEncryption(keys.outboundCipher(), keys.inboundCipher());
++        } catch (java.security.GeneralSecurityException e) {
++            channel.close();
++            return true;
++        }
++        then.run();
++        return true;
 +    }
 +
 +    public void holdInLogin(int protocol) {
@@ -164,7 +210,21 @@ index 38c9037..4bea06d 100644
      public void spawnPlayer() {
          updateState(State.PLAY);
  
-@@ -288,7 +407,8 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+@@ -282,13 +447,22 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+         String name = getUsername();
+         Log.debug("%s kicked: %s", (name != null ? name : this.address), ComponentUtils.toPlainString(reason));
+ 
++        if (this.afterOptions != null) {
++            // BlockBridge: 26.4+ client is switching encryption on and would read a plain message as garbage: just close
++            this.afterOptions = null;
++            this.optionsKeys = null;
++            this.channel.close();
++            return;
++        }
++
+         if (!(this.state == State.LOGIN || this.state == State.CONFIGURATION || this.state == State.PLAY)) {
+             this.channel.close();
+             return;
          }
  
          Packet packet;
@@ -174,7 +234,7 @@ index 38c9037..4bea06d 100644
              PacketLoginDisconnect packetLoginDisconnect = new PacketLoginDisconnect();
              packetLoginDisconnect.setReason(reason);
              packet = packetLoginDisconnect;
-@@ -314,6 +434,17 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+@@ -314,6 +488,17 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
      }
  
      public void sendKeepAlive() {
@@ -192,7 +252,7 @@ index 38c9037..4bea06d 100644
          if (state.equals(State.PLAY)) {
              PacketKeepAlive keepAlive = new PacketKeepAlive();
              keepAlive.setId(ThreadLocalRandom.current().nextLong());
-@@ -345,11 +476,13 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
+@@ -345,11 +530,13 @@ public class ClientConnection extends ChannelInboundHandlerAdapter {
  
      public void updateState(@NonNull State state) {
          this.state = state;
@@ -207,7 +267,7 @@ index 38c9037..4bea06d 100644
      }
  
 diff --git a/src/main/java/ua/nanit/limbo/connection/PacketHandler.java b/src/main/java/ua/nanit/limbo/connection/PacketHandler.java
-index ac56783..8af96f8 100644
+index ac56783..cbfe375 100644
 --- a/src/main/java/ua/nanit/limbo/connection/PacketHandler.java
 +++ b/src/main/java/ua/nanit/limbo/connection/PacketHandler.java
 @@ -13,6 +13,9 @@
@@ -220,7 +280,7 @@ index ac56783..8af96f8 100644
   */
  
  package ua.nanit.limbo.connection;
-@@ -24,9 +27,12 @@ import net.kyori.adventure.text.Component;
+@@ -24,24 +27,36 @@ import net.kyori.adventure.text.Component;
  import net.kyori.adventure.text.format.NamedTextColor;
  import ua.nanit.limbo.LimboConstants;
  import ua.nanit.limbo.protocol.ByteMessage;
@@ -230,13 +290,20 @@ index ac56783..8af96f8 100644
  import ua.nanit.limbo.protocol.packets.configuration.PacketKnownPacks;
 +import ua.nanit.limbo.protocol.packets.login.PacketEncryptionRequest;
 +import ua.nanit.limbo.protocol.packets.login.PacketEncryptionResponse;
++import ua.nanit.limbo.protocol.packets.login.PacketKeyExchange;
++import ua.nanit.limbo.protocol.packets.login.PacketKeyResponse;
  import ua.nanit.limbo.protocol.packets.login.PacketLoginAcknowledged;
  import ua.nanit.limbo.protocol.packets.login.PacketLoginPluginRequest;
  import ua.nanit.limbo.protocol.packets.login.PacketLoginPluginResponse;
-@@ -37,11 +43,16 @@ import ua.nanit.limbo.protocol.packets.status.PacketStatusResponse;
+ import ua.nanit.limbo.protocol.packets.login.PacketLoginStart;
++import ua.nanit.limbo.protocol.packets.login.PacketOptionsApplied;
+ import ua.nanit.limbo.protocol.packets.status.PacketStatusPing;
+ import ua.nanit.limbo.protocol.packets.status.PacketStatusRequest;
+ import ua.nanit.limbo.protocol.packets.status.PacketStatusResponse;
  import ua.nanit.limbo.protocol.registry.State;
  import ua.nanit.limbo.protocol.registry.Version;
  import ua.nanit.limbo.server.LimboServer;
++import ua.nanit.limbo.server.LoginKeyExchange;
 +import ua.nanit.limbo.server.QueueControl;
 +import ua.nanit.limbo.server.SessionAuth;
  import ua.nanit.limbo.server.Log;
@@ -250,7 +317,7 @@ index ac56783..8af96f8 100644
  import java.util.UUID;
  import java.util.concurrent.ThreadLocalRandom;
  
-@@ -52,6 +63,7 @@ public class PacketHandler {
+@@ -52,6 +67,7 @@ public class PacketHandler {
  
      public void handle(@NonNull ClientConnection conn, @NonNull PacketHandshake packet) {
          conn.updateVersion(packet.getVersion());
@@ -258,7 +325,7 @@ index ac56783..8af96f8 100644
  
          switch (packet.getIntent()) {
              case STATUS -> {
-@@ -63,8 +75,17 @@ public class PacketHandler {
+@@ -63,8 +79,17 @@ public class PacketHandler {
                  conn.updateState(State.LOGIN);
  
                  if (!conn.getClientVersion().isSupported()) {
@@ -278,7 +345,7 @@ index ac56783..8af96f8 100644
                  }
  
                  if (this.server.getConfig().getInfoForwarding().isLegacy()) {
-@@ -126,6 +147,22 @@ public class PacketHandler {
+@@ -126,6 +151,22 @@ public class PacketHandler {
          if (conn.getUsername() != null) {
              return;
          }
@@ -301,7 +368,7 @@ index ac56783..8af96f8 100644
          if (server.getConfig().getMaxPlayers() > 0 &&
                  server.getConnections().getCount() >= server.getConfig().getMaxPlayers()) {
              conn.disconnect(Component.text("Too many players connected", NamedTextColor.RED));
-@@ -157,9 +194,113 @@ public class PacketHandler {
+@@ -157,9 +198,187 @@ public class PacketHandler {
              }
          }
  
@@ -309,17 +376,35 @@ index ac56783..8af96f8 100644
 +            conn.setPlayerKey(packet.getPlayerPublicKey());
 +            // BlockBridge: premium login check (same on every version). The result goes to the app as BB_LIMBO_AUTH; the relay
 +            // gives queue priority (OP / priority list) only to verified players.
++            // No answer in time: close. A same-name check ("verified only") gets 10 s, so nobody can hold that single slot by staying silent
++            long keyWait = conn.isVerifiedOnly() ? 10 : 30;
++            if (conn.getClientVersion().moreOrEqual(Version.V26_4)) {
++                // 26.4+ replaced the RSA encryption request with an X25519 key exchange (key packet, then apply options)
++                LoginKeyExchange kx;
++                try {
++                    kx = new LoginKeyExchange(conn.getClientVersion().getProtocolNumber(), true);
++                } catch (GeneralSecurityException e) {
++                    conn.disconnect(AUTH_FAILED);
++                    return;
++                }
++                conn.setKeyExchange(kx);
++                conn.sendPacket(new PacketKeyExchange(kx.salt(), LoginKeyExchange.SERVER_NAME, kx.serverPublicKey(), kx.isAuthRequested()));
++                conn.getChannel().eventLoop().schedule(() -> {
++                    if (conn.isConnected() && conn.getKeyExchange() == kx) {
++                        conn.disconnect(AUTH_FAILED);
++                    }
++                }, keyWait, java.util.concurrent.TimeUnit.SECONDS);
++                return;
++            }
 +            byte[] token = new byte[4];
 +            ThreadLocalRandom.current().nextBytes(token);
 +            conn.setVerifyToken(token);
 +            conn.sendPacket(new PacketEncryptionRequest(SessionAuth.publicKey(), token));
-+            // No answer in time: close. A same-name check ("verified only") gets 10 s, so nobody can hold that single slot by staying silent
-+            long wait = conn.isVerifiedOnly() ? 10 : 30;
 +            conn.getChannel().eventLoop().schedule(() -> {
 +                if (conn.isConnected() && conn.getVerifyToken() == token) {
 +                    conn.disconnect(AUTH_FAILED);
 +                }
-+            }, wait, java.util.concurrent.TimeUnit.SECONDS);
++            }, keyWait, java.util.concurrent.TimeUnit.SECONDS);
 +            return;
 +        }
 +
@@ -365,6 +450,42 @@ index ac56783..8af96f8 100644
 +            return;
 +        }
 +        conn.setPlayerKey(null);
++        checkSession(conn, name, SessionAuth.serverHash(secret), null);
++    }
++
++    /** BlockBridge: 26.4+ key answer — agree on the keys, check the client's integrity digest, then the Mojang session check. */
++    public void handle(@NonNull ClientConnection conn, @NonNull PacketKeyResponse packet) {
++        LoginKeyExchange kx = conn.getKeyExchange();
++        String name = conn.getUsername();
++        if (kx == null || name == null) {
++            conn.disconnect(AUTH_FAILED);
++            return;
++        }
++        conn.setKeyExchange(null);
++        String serverId;
++        try {
++            kx.accept(packet.getClientKey(), name, packet.getDigest());
++            serverId = kx.authDigest();
++        } catch (GeneralSecurityException e) {
++            conn.disconnect(AUTH_FAILED);
++            return;
++        }
++        checkSession(conn, name, serverId, kx);
++    }
++
++    /** BlockBridge: 26.4+ the client switched encryption on. Anything else here is a protocol error. */
++    public void handle(@NonNull ClientConnection conn, @NonNull PacketOptionsApplied packet) {
++        if (!conn.onOptionsApplied()) {
++            conn.getChannel().close();
++        }
++    }
++
++    /**
++     * BlockBridge: Mojang hasJoined for this name and serverId, then let the connection in (verified or not) or turn it away.
++     * keys == null: up to 26.3, encryption is already on. Otherwise (26.4+) encryption is switched on only when letting in;
++     * a refusal is sent in plain text, as vanilla does.
++     */
++    private void checkSession(ClientConnection conn, String name, String serverId, LoginKeyExchange keys) {
 +        if (!SessionAuth.tryStart()) {
 +            // Too many checks at once or in the last minute (protects the session server limit): same as "session server unreachable" —
 +            // wait in the normal line without priority, so filling the limit with fake answers cannot shut everyone out.
@@ -372,10 +493,11 @@ index ac56783..8af96f8 100644
 +                conn.disconnect(SAME_NAME_WAITING);
 +                return;
 +            }
-+            conn.fireLoginSuccess();
++            noteUnverified("BUSY");
++            admit(conn, keys, conn::fireLoginSuccess);
 +            return;
 +        }
-+        SessionAuth.hasJoined(name, SessionAuth.serverHash(secret)).whenComplete((o, e) -> SessionAuth.finish()).thenAccept((o) -> conn.getChannel().eventLoop().execute(() -> {
++        SessionAuth.hasJoined(name, serverId).whenComplete((o, e) -> SessionAuth.finish()).thenAccept((o) -> conn.getChannel().eventLoop().execute(() -> {
 +            if (!conn.isConnected()) {
 +                return;
 +            }
@@ -388,28 +510,47 @@ index ac56783..8af96f8 100644
 +                    }
 +                    conn.getGameProfile().setUuid(o.uuid()); // memory only, for this connection
 +                    conn.setVerified(true);
-+                    // A verified player takes over the name: anyone else waiting here under it (unverified) is moved out
-+                    String key = QueueControl.keyOf(conn);
-+                    for (ClientConnection other : List.copyOf(server.getConnections().getAllConnections())) {
-+                        if (other != conn && QueueControl.keyOf(other).equals(key)) {
-+                            other.disconnect(REPLACED_BY_VERIFIED);
++                    admit(conn, keys, () -> {
++                        // A verified player takes over the name: anyone else waiting here under it (unverified) is moved out
++                        String key = QueueControl.keyOf(conn);
++                        for (ClientConnection other : List.copyOf(server.getConnections().getAllConnections())) {
++                            if (other != conn && QueueControl.keyOf(other).equals(key)) {
++                                other.disconnect(REPLACED_BY_VERIFIED);
++                            }
 +                        }
-+                    }
-+                    if (QueueControl.isEnabled()) {
-+                        System.out.println("BB_LIMBO_AUTH " + conn.getBbConnId() + " " + QueueControl.keyOf(conn));
-+                        System.out.flush();
-+                    }
-+                    conn.fireLoginSuccess();
++                        if (QueueControl.isEnabled()) {
++                            System.out.println("BB_LIMBO_AUTH " + conn.getBbConnId() + " " + QueueControl.keyOf(conn));
++                            System.out.flush();
++                        }
++                        conn.fireLoginSuccess();
++                    });
 +                }
 +                default -> {
 +                    if (conn.isVerifiedOnly()) {
 +                        conn.disconnect(SAME_NAME_WAITING); // same name already waiting and this one could not be verified
 +                        return;
 +                    }
-+                    conn.fireLoginSuccess(); // session server unreachable: wait in the normal line, no priority
++                    noteUnverified("UNREACHABLE");
++                    admit(conn, keys, conn::fireLoginSuccess); // session server unreachable: wait in the normal line, no priority
 +                }
 +            }
 +        }));
++    }
++
++    /** BlockBridge: tells the app (no name, no address) that a premium check was skipped, so a missing OP priority can be explained. */
++    private static void noteUnverified(String why) {
++        if (QueueControl.isEnabled()) {
++            System.out.println("BB_LIMBO_AUTH_SKIP " + why);
++            System.out.flush();
++        }
++    }
++
++    private static void admit(ClientConnection conn, LoginKeyExchange keys, Runnable then) {
++        if (keys == null) {
++            then.run();
++        } else {
++            conn.applyEncryption(keys, then);
++        }
 +    }
 +
      public void handle(@NonNull ClientConnection conn, @NonNull PacketLoginPluginResponse packet) {
@@ -605,6 +746,64 @@ index bd8bc02..490b8ee 100644
          } catch (IllegalArgumentException e) {
              this.version = Version.UNDEFINED;
          }
+diff --git a/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketApplyOptions.java b/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketApplyOptions.java
+new file mode 100644
+index 0000000..1168708
+--- /dev/null
++++ b/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketApplyOptions.java
+@@ -0,0 +1,52 @@
++/*
++ * BlockBridge addition to NanoLimbo (2026-12), for the BlockBridge waiting room.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++package ua.nanit.limbo.protocol.packets.login;
++
++import lombok.NonNull;
++import ua.nanit.limbo.protocol.ByteMessage;
++import ua.nanit.limbo.protocol.PacketOut;
++import ua.nanit.limbo.protocol.registry.Version;
++
++/**
++ * BlockBridge modification: 26.4+ apply connection options (clientbound login 0x06). Body: [byte flags] (1 = encryption, 2 = compression).
++ * The client turns on decryption as soon as it reads this, so nothing else may be sent until it answers (PacketOptionsApplied).
++ */
++public class PacketApplyOptions implements PacketOut {
++
++    public static final byte ENCRYPTION = 1;
++    private final byte options;
++
++    public PacketApplyOptions(byte options) {
++        this.options = options;
++    }
++
++    /** Used only by the packet registry to look up the packet id. */
++    public PacketApplyOptions() {
++        this((byte) 0);
++    }
++
++    @Override
++    public void encode(@NonNull ByteMessage msg, @NonNull Version version) {
++        msg.writeByte(options);
++    }
++
++    @Override
++    public String toString() {
++        return getClass().getSimpleName();
++    }
++}
 diff --git a/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketEncryptionRequest.java b/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketEncryptionRequest.java
 new file mode 100644
 index 0000000..743abfd
@@ -758,6 +957,138 @@ index 0000000..2e8205a
 +        return getClass().getSimpleName();
 +    }
 +}
+diff --git a/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketKeyExchange.java b/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketKeyExchange.java
+new file mode 100644
+index 0000000..1ea4947
+--- /dev/null
++++ b/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketKeyExchange.java
+@@ -0,0 +1,60 @@
++/*
++ * BlockBridge addition to NanoLimbo (2026-12), for the BlockBridge waiting room.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++package ua.nanit.limbo.protocol.packets.login;
++
++import lombok.NonNull;
++import ua.nanit.limbo.protocol.ByteMessage;
++import ua.nanit.limbo.protocol.PacketOut;
++import ua.nanit.limbo.protocol.registry.Version;
++
++/**
++ * BlockBridge modification: 26.4+ login key packet (clientbound login 0x01, replaces the RSA encryption request).
++ * Body as vanilla: [long salt][string serverId (max 20)][varint-length X.509 DER X25519 public key][bool should authenticate].
++ */
++public class PacketKeyExchange implements PacketOut {
++
++    private final long salt;
++    private final String serverId;
++    private final byte[] serverKey;
++    private final boolean shouldAuthenticate;
++
++    public PacketKeyExchange(long salt, String serverId, byte[] serverKey, boolean shouldAuthenticate) {
++        this.salt = salt;
++        this.serverId = serverId;
++        this.serverKey = serverKey;
++        this.shouldAuthenticate = shouldAuthenticate;
++    }
++
++    /** Used only by the packet registry to look up the packet id. */
++    public PacketKeyExchange() {
++        this(0, "", new byte[0], false);
++    }
++
++    @Override
++    public void encode(@NonNull ByteMessage msg, @NonNull Version version) {
++        msg.writeLong(salt);
++        msg.writeString(serverId);
++        msg.writeBytesArray(serverKey);
++        msg.writeBoolean(shouldAuthenticate);
++    }
++
++    @Override
++    public String toString() {
++        return getClass().getSimpleName();
++    }
++}
+diff --git a/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketKeyResponse.java b/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketKeyResponse.java
+new file mode 100644
+index 0000000..67cfe13
+--- /dev/null
++++ b/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketKeyResponse.java
+@@ -0,0 +1,60 @@
++/*
++ * BlockBridge addition to NanoLimbo (2026-12), for the BlockBridge waiting room.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++package ua.nanit.limbo.protocol.packets.login;
++
++import io.netty.handler.codec.DecoderException;
++import lombok.Getter;
++import lombok.NonNull;
++import ua.nanit.limbo.connection.ClientConnection;
++import ua.nanit.limbo.protocol.ByteMessage;
++import ua.nanit.limbo.protocol.PacketIn;
++import ua.nanit.limbo.protocol.registry.Version;
++import ua.nanit.limbo.server.LimboServer;
++import ua.nanit.limbo.server.LoginKeyExchange;
++
++/**
++ * BlockBridge modification: 26.4+ login key answer (serverbound login 0x01, replaces the RSA encryption response).
++ * Body as vanilla: [varint-length X.509 DER X25519 public key (max 384)][32-byte integrity digest, no length].
++ */
++@Getter
++public class PacketKeyResponse implements PacketIn {
++
++    private static final int MAX_KEY = 384;
++    private byte[] clientKey;
++    private byte[] digest;
++
++    @Override
++    public void decode(@NonNull ByteMessage msg, @NonNull Version version) {
++        this.clientKey = msg.readArray(MAX_KEY);
++        if (msg.readableBytes() < LoginKeyExchange.DIGEST_SIZE) {
++            throw new DecoderException("short key answer");
++        }
++        this.digest = new byte[LoginKeyExchange.DIGEST_SIZE];
++        msg.readBytes(digest);
++    }
++
++    @Override
++    public void handle(@NonNull ClientConnection conn, @NonNull LimboServer server) {
++        server.getPacketHandler().handle(conn, this);
++    }
++
++    @Override
++    public String toString() {
++        return getClass().getSimpleName();
++    }
++}
 diff --git a/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketLoginStart.java b/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketLoginStart.java
 index 8924262..16ed5c2 100644
 --- a/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketLoginStart.java
@@ -810,6 +1141,59 @@ index 3b299fc..322a3e6 100644
      }
  
      @Override
+diff --git a/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketOptionsApplied.java b/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketOptionsApplied.java
+new file mode 100644
+index 0000000..5d0bfb1
+--- /dev/null
++++ b/src/main/java/ua/nanit/limbo/protocol/packets/login/PacketOptionsApplied.java
+@@ -0,0 +1,47 @@
++/*
++ * BlockBridge addition to NanoLimbo (2026-12), for the BlockBridge waiting room.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++package ua.nanit.limbo.protocol.packets.login;
++
++import lombok.NonNull;
++import ua.nanit.limbo.connection.ClientConnection;
++import ua.nanit.limbo.protocol.ByteMessage;
++import ua.nanit.limbo.protocol.PacketIn;
++import ua.nanit.limbo.protocol.registry.Version;
++import ua.nanit.limbo.server.LimboServer;
++
++/**
++ * BlockBridge modification: 26.4+ options applied (serverbound login 0x05, empty). The last plain packet from the client;
++ * everything after it is encrypted both ways.
++ */
++public class PacketOptionsApplied implements PacketIn {
++
++    @Override
++    public void decode(@NonNull ByteMessage msg, @NonNull Version version) {
++        // empty body
++    }
++
++    @Override
++    public void handle(@NonNull ClientConnection conn, @NonNull LimboServer server) {
++        server.getPacketHandler().handle(conn, this);
++    }
++
++    @Override
++    public String toString() {
++        return getClass().getSimpleName();
++    }
++}
 diff --git a/src/main/java/ua/nanit/limbo/protocol/packets/play/PacketBossBarOp.java b/src/main/java/ua/nanit/limbo/protocol/packets/play/PacketBossBarOp.java
 new file mode 100644
 index 0000000..2862ef4
@@ -962,7 +1346,7 @@ index 0000000..2cc859c
 +    }
 +}
 diff --git a/src/main/java/ua/nanit/limbo/protocol/registry/State.java b/src/main/java/ua/nanit/limbo/protocol/registry/State.java
-index 3e7df91..84152f1 100644
+index 3e7df91..f24de8d 100644
 --- a/src/main/java/ua/nanit/limbo/protocol/registry/State.java
 +++ b/src/main/java/ua/nanit/limbo/protocol/registry/State.java
 @@ -13,6 +13,9 @@
@@ -994,29 +1378,45 @@ index 3e7df91..84152f1 100644
          }
      },
      STATUS {
-@@ -74,6 +82,10 @@ public enum State {
+@@ -74,6 +82,18 @@ public enum State {
                      PacketLoginStart::new,
                      map(0x00, Version.getMin(), Version.getMax())
              );
 +            serverBound.register(
 +                    PacketEncryptionResponse::new, // BlockBridge: premium login check
-+                    map(0x01, Version.getMin(), Version.getMax())
++                    map(0x01, Version.getMin(), V26_3)
++            );
++            serverBound.register(
++                    PacketKeyResponse::new, // BlockBridge: premium login check, 26.4+ key exchange
++                    map(0x01, V26_4, Version.getMax())
++            );
++            serverBound.register(
++                    PacketOptionsApplied::new, // BlockBridge: 26.4+ encryption switch-over
++                    map(0x05, V26_4, Version.getMax())
 +            );
              serverBound.register(
                      PacketLoginPluginResponse::new,
                      map(0x02, Version.getMin(), Version.getMax())
-@@ -86,6 +98,10 @@ public enum State {
+@@ -86,6 +106,18 @@ public enum State {
                      PacketLoginDisconnect::new,
                      map(0x00, Version.getMin(), Version.getMax())
              );
 +            clientBound.register(
 +                    PacketEncryptionRequest::new, // BlockBridge: premium login check
-+                    map(0x01, Version.getMin(), Version.getMax())
++                    map(0x01, Version.getMin(), V26_3)
++            );
++            clientBound.register(
++                    PacketKeyExchange::new, // BlockBridge: premium login check, 26.4+ key exchange
++                    map(0x01, V26_4, Version.getMax())
++            );
++            clientBound.register(
++                    PacketApplyOptions::new, // BlockBridge: 26.4+ encryption switch-over
++                    map(0x06, V26_4, Version.getMax())
 +            );
              clientBound.register(
                      PacketLoginSuccess::new,
                      map(0x02, Version.getMin(), Version.getMax())
-@@ -194,7 +210,8 @@ public enum State {
+@@ -194,7 +226,8 @@ public enum State {
                      map(0x15, V1_20_3, V1_20_3),
                      map(0x1D, V1_20_5, V1_21_4),
                      map(0x1C, V1_21_5, V1_21_7),
@@ -1026,7 +1426,7 @@ index 3e7df91..84152f1 100644
              );
              clientBound.register(PacketDeclareCommands::new,
                      map(0x11, V1_13, V1_14_4),
-@@ -206,7 +223,8 @@ public enum State {
+@@ -206,7 +239,8 @@ public enum State {
                      map(0x0E, V1_19_3, V1_19_3),
                      map(0x10, V1_19_4, V1_20),
                      map(0x11, V1_20_2, V1_21_4),
@@ -1036,7 +1436,7 @@ index 3e7df91..84152f1 100644
              );
              clientBound.register(PacketLogin::new,
                      map(0x01, V1_7_2, V1_8),
-@@ -226,7 +244,8 @@ public enum State {
+@@ -226,7 +260,8 @@ public enum State {
                      map(0x2B, V1_21_5, V1_21_7),
                      map(0x30, V1_21_9, V1_21_11),
                      map(0x31, V26_1, V26_2),
@@ -1046,7 +1446,7 @@ index 3e7df91..84152f1 100644
              );
              clientBound.register(PacketPluginMessage::new,
                      map(0x19, V1_13, V1_13_2),
-@@ -241,7 +260,8 @@ public enum State {
+@@ -241,7 +276,8 @@ public enum State {
                      map(0x17, V1_19_4, V1_20),
                      map(0x18, V1_20_2, V1_20_3),
                      map(0x19, V1_20_5, V1_21_4),
@@ -1056,7 +1456,7 @@ index 3e7df91..84152f1 100644
              );
              clientBound.register(PacketPlayerAbilities::new,
                      map(0x39, V1_7_2, V1_8),
-@@ -263,7 +283,8 @@ public enum State {
+@@ -263,7 +299,8 @@ public enum State {
                      map(0x39, V1_21_5, V1_21_7),
                      map(0x3E, V1_21_9, V1_21_11),
                      map(0x40, V26_1, V26_2),
@@ -1066,7 +1466,7 @@ index 3e7df91..84152f1 100644
              );
              clientBound.register(PacketPlayerPositionAndLook::new,
                      map(0x08, V1_7_2, V1_8),
-@@ -285,7 +306,8 @@ public enum State {
+@@ -285,7 +322,8 @@ public enum State {
                      map(0x41, V1_21_5, V1_21_7),
                      map(0x46, V1_21_9, V1_21_11),
                      map(0x48, V26_1, V26_2),
@@ -1076,7 +1476,7 @@ index 3e7df91..84152f1 100644
              );
              clientBound.register(PacketKeepAlive::new,
                      map(0x00, V1_7_2, V1_8),
-@@ -306,7 +328,8 @@ public enum State {
+@@ -306,7 +344,8 @@ public enum State {
                      map(0x26, V1_21_5, V1_21_7),
                      map(0x2B, V1_21_9, V1_21_11),
                      map(0x2C, V26_1, V26_2),
@@ -1086,7 +1486,7 @@ index 3e7df91..84152f1 100644
              );
              clientBound.register(PacketChatMessage::new,
                      map(0x02, V1_7_2, V1_8),
-@@ -326,7 +349,27 @@ public enum State {
+@@ -326,7 +365,27 @@ public enum State {
                      map(0x72, V1_21_5, V1_21_7),
                      map(0x77, V1_21_9, V1_21_11),
                      map(0x79, V26_1, V26_2),
@@ -1115,7 +1515,7 @@ index 3e7df91..84152f1 100644
              );
              clientBound.register(PacketBossBar::new,
                      map(0x0C, V1_9, V1_14_4),
-@@ -336,7 +379,8 @@ public enum State {
+@@ -336,7 +395,8 @@ public enum State {
                      map(0x0A, V1_19, V1_19_3),
                      map(0x0B, V1_19_4, V1_20),
                      map(0x0A, V1_20_2, V1_21_4),
@@ -1125,7 +1525,7 @@ index 3e7df91..84152f1 100644
              );
              clientBound.register(PacketPlayerInfo::new,
                      map(0x38, V1_7_2, V1_8),
-@@ -358,7 +402,8 @@ public enum State {
+@@ -358,7 +418,8 @@ public enum State {
                      map(0x3F, V1_21_5, V1_21_7),
                      map(0x44, V1_21_9, V1_21_11),
                      map(0x46, V26_1, V26_2),
@@ -1135,7 +1535,7 @@ index 3e7df91..84152f1 100644
              );
              clientBound.register(PacketTitleLegacy::new,
                      map(0x45, V1_8, V1_11_1),
-@@ -382,7 +427,8 @@ public enum State {
+@@ -382,7 +443,8 @@ public enum State {
                      map(0x6B, V1_21_5, V1_21_7),
                      map(0x70, V1_21_9, V1_21_11),
                      map(0x72, V26_1, V26_2),
@@ -1145,7 +1545,7 @@ index 3e7df91..84152f1 100644
              );
              clientBound.register(PacketTitleSetSubTitle::new,
                      map(0x57, V1_17, V1_17_1),
-@@ -397,7 +443,8 @@ public enum State {
+@@ -397,7 +459,8 @@ public enum State {
                      map(0x69, V1_21_5, V1_21_7),
                      map(0x6E, V1_21_9, V1_21_11),
                      map(0x70, V26_1, V26_2),
@@ -1155,7 +1555,7 @@ index 3e7df91..84152f1 100644
              );
              clientBound.register(PacketTitleTimes::new,
                      map(0x5A, V1_17, V1_17_1),
-@@ -412,7 +459,8 @@ public enum State {
+@@ -412,7 +475,8 @@ public enum State {
                      map(0x6C, V1_21_5, V1_21_7),
                      map(0x71, V1_21_9, V1_21_11),
                      map(0x73, V26_1, V26_2),
@@ -1165,7 +1565,7 @@ index 3e7df91..84152f1 100644
              );
              clientBound.register(PacketPlayerListHeader::new,
                      map(0x47, V1_8, V1_8),
-@@ -437,7 +485,8 @@ public enum State {
+@@ -437,7 +501,8 @@ public enum State {
                      map(0x73, V1_21_5, V1_21_7),
                      map(0x78, V1_21_9, V1_21_11),
                      map(0x7A, V26_1, V26_2),
@@ -1175,7 +1575,7 @@ index 3e7df91..84152f1 100644
              );
              clientBound.register(PacketSpawnPosition::new,
                      map(0x4C, V1_19_3, V1_19_3),
-@@ -449,7 +498,8 @@ public enum State {
+@@ -449,7 +514,8 @@ public enum State {
                      map(0x5A, V1_21_5, V1_21_7),
                      map(0x5F, V1_21_9, V1_21_11),
                      map(0x61, V26_1, V26_2),
@@ -1185,7 +1585,7 @@ index 3e7df91..84152f1 100644
              );
              clientBound.register(PacketGameEvent::new,
                      map(0x20, V1_20_3, V1_20_3),
-@@ -457,7 +507,8 @@ public enum State {
+@@ -457,7 +523,8 @@ public enum State {
                      map(0x23, V1_21_2, V1_21_4),
                      map(0x22, V1_21_5, V1_21_7),
                      map(0x26, V1_21_9, V26_2),
@@ -1195,7 +1595,7 @@ index 3e7df91..84152f1 100644
              );
              clientBound.register(PacketChunkWithLight::new,
                      map(0x25, V1_20_3, V1_20_3),
-@@ -466,7 +517,8 @@ public enum State {
+@@ -466,7 +533,8 @@ public enum State {
                      map(0x27, V1_21_5, V1_21_7),
                      map(0x2C, V1_21_9, V1_21_11),
                      map(0x2D, V26_1, V26_2),
@@ -1338,9 +1738,224 @@ index 75a93f7..e25dfd4 100644
      }
  
      private void broadcastKeepAlive() {
+diff --git a/src/main/java/ua/nanit/limbo/server/LoginKeyExchange.java b/src/main/java/ua/nanit/limbo/server/LoginKeyExchange.java
+new file mode 100644
+index 0000000..793e240
+--- /dev/null
++++ b/src/main/java/ua/nanit/limbo/server/LoginKeyExchange.java
+@@ -0,0 +1,209 @@
++/*
++ * BlockBridge addition to NanoLimbo (2026-12), for the BlockBridge waiting room.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++package ua.nanit.limbo.server;
++
++import javax.crypto.Cipher;
++import javax.crypto.KeyAgreement;
++import javax.crypto.Mac;
++import javax.crypto.spec.IvParameterSpec;
++import javax.crypto.spec.SecretKeySpec;
++import java.nio.ByteBuffer;
++import java.nio.charset.StandardCharsets;
++import java.security.GeneralSecurityException;
++import java.security.KeyFactory;
++import java.security.KeyPair;
++import java.security.KeyPairGenerator;
++import java.security.MessageDigest;
++import java.security.PublicKey;
++import java.security.SecureRandom;
++import java.security.interfaces.XECPublicKey;
++import java.security.spec.NamedParameterSpec;
++import java.security.spec.X509EncodedKeySpec;
++import java.util.Arrays;
++import java.util.Random;
++
++/**
++ * BlockBridge modification: the 26.4+ login key exchange (protocol 778+), server side, written from the protocol as the
++ * vanilla client speaks it. X25519 agreement, HKDF-SHA256 (salt = session salt + fixed 24 bytes) into two AES-128 stream keys
++ * and two HMAC-SHA256 keys. The client proves it derived the same keys with an integrity digest, the Mojang session check uses
++ * the base32 authentication digest as serverId, and AES/CFB8 IVs come from java.util.Random seeded by the integrity digest.
++ * Side A is this waiting room (name "server"), side B the player (name from login start). Keys live in memory for one login only.
++ */
++public final class LoginKeyExchange {
++
++    public static final String SERVER_NAME = "server";
++    public static final int DIGEST_SIZE = 32;
++    private static final byte SEP = 43; // '+'
++    private static final byte[] FIXED_SALT = ByteBuffer.allocate(24)
++            .putLong(3195254534265565831L).putLong(8302438179253405948L).putLong(6794457759077931664L).array();
++    private static final char[] BASE32_HEX = "0123456789ABCDEFGHIJKLMNOPQRSTUV".toCharArray();
++    private static final SecureRandom RANDOM = new SecureRandom();
++
++    private final KeyPair serverKeys;
++    private final long salt;
++    private final int protocol;
++    private final boolean isAuthRequested;
++    private byte[] streamAToB;
++    private byte[] streamBToA;
++    private byte[] authKey;
++    private byte[] integrityKey;
++    private byte[] serverPub;
++    private byte[] clientPub;
++    private String clientName;
++
++    public LoginKeyExchange(int protocol, boolean isAuthRequested) throws GeneralSecurityException {
++        KeyPairGenerator g = KeyPairGenerator.getInstance("X25519");
++        this.serverKeys = g.generateKeyPair();
++        this.salt = RANDOM.nextLong();
++        this.protocol = protocol;
++        this.isAuthRequested = isAuthRequested;
++    }
++
++    public long salt() {
++        return salt;
++    }
++
++    public boolean isAuthRequested() {
++        return isAuthRequested;
++    }
++
++    /** X.509 DER of this side's public key, as sent in the key packet. */
++    public byte[] serverPublicKey() {
++        return serverKeys.getPublic().getEncoded();
++    }
++
++    /**
++     * Agrees on the keys with the client's public key and checks the client's integrity digest. Throws if the key is not X25519
++     * or the digest does not match (wrong name, salt, protocol or a tampered key), as vanilla does.
++     */
++    public void accept(byte[] clientKeyDer, String name, byte[] clientDigest) throws GeneralSecurityException {
++        PublicKey peer = KeyFactory.getInstance("XDH").generatePublic(new X509EncodedKeySpec(clientKeyDer));
++        if (!(peer instanceof XECPublicKey xec) || !(xec.getParams() instanceof NamedParameterSpec p) || !"X25519".equals(p.getName())) {
++            throw new GeneralSecurityException("wrong curve");
++        }
++        KeyAgreement ka = KeyAgreement.getInstance("XDH");
++        ka.init(serverKeys.getPrivate());
++        ka.doPhase(peer, true);
++        byte[] ikm = ka.generateSecret();
++        byte[] prk = hmac(concat(ByteBuffer.allocate(8).putLong(salt).array(), FIXED_SALT), ikm);
++        Arrays.fill(ikm, (byte) 0);
++        String conn = "a=" + SERVER_NAME + ";b=" + name + ";protocol=" + protocol;
++        String auth = "a=" + SERVER_NAME + ";b=" + name;
++        this.streamAToB = expand(prk, "a_to_b;" + conn, 16);
++        this.streamBToA = expand(prk, "b_to_a;" + conn, 16);
++        this.authKey = expand(prk, "authenticate;" + auth, 32);
++        this.integrityKey = expand(prk, "verify;" + auth, 32);
++        Arrays.fill(prk, (byte) 0);
++        this.serverPub = serverKeys.getPublic().getEncoded();
++        this.clientPub = peer.getEncoded();
++        this.clientName = name;
++        if (clientDigest == null || !MessageDigest.isEqual(integrityDigest(), clientDigest)) {
++            throw new GeneralSecurityException("integrity digest");
++        }
++    }
++
++    /** serverId for the Mojang hasJoined check (the client sent the same value to joinServer). */
++    public String authDigest() throws GeneralSecurityException {
++        Mac mac = Mac.getInstance("HmacSHA256");
++        mac.init(new SecretKeySpec(authKey, "HmacSHA256"));
++        mac.update(serverPub);
++        mac.update(SEP);
++        mac.update(clientPub);
++        return base32Hex(Arrays.copyOf(mac.doFinal(), 25));
++    }
++
++    /** Encrypts what this side sends: A→B key, server-to-client IV. */
++    public Cipher outboundCipher() throws GeneralSecurityException {
++        return cipher(Cipher.ENCRYPT_MODE, streamAToB, ivs()[0]);
++    }
++
++    /** Decrypts what the client sends: B→A key, client-to-server IV. */
++    public Cipher inboundCipher() throws GeneralSecurityException {
++        return cipher(Cipher.DECRYPT_MODE, streamBToA, ivs()[1]);
++    }
++
++    private byte[][] ivs() throws GeneralSecurityException {
++        Random r = new Random(Arrays.hashCode(integrityDigest()));
++        byte[] serverToClient = new byte[16];
++        byte[] clientToServer = new byte[16];
++        r.nextBytes(serverToClient);
++        r.nextBytes(clientToServer);
++        return new byte[][]{serverToClient, clientToServer};
++    }
++
++    private byte[] integrityDigest() throws GeneralSecurityException {
++        Mac mac = Mac.getInstance("HmacSHA256");
++        mac.init(new SecretKeySpec(integrityKey, "HmacSHA256"));
++        mac.update(ByteBuffer.allocate(4).putInt(protocol).array());
++        mac.update(SEP);
++        mac.update(ByteBuffer.allocate(8).putLong(salt).array());
++        mac.update(SEP);
++        mac.update((byte) (isAuthRequested ? 1 : 2));
++        mac.update(SEP);
++        mac.update(SERVER_NAME.getBytes(StandardCharsets.UTF_8));
++        mac.update(SEP);
++        mac.update(serverPub);
++        mac.update(SEP);
++        mac.update(clientName.getBytes(StandardCharsets.UTF_8));
++        mac.update(SEP);
++        mac.update(clientPub);
++        return mac.doFinal();
++    }
++
++    private static Cipher cipher(int mode, byte[] key, byte[] iv) throws GeneralSecurityException {
++        Cipher c = Cipher.getInstance("AES/CFB8/NoPadding");
++        c.init(mode, new SecretKeySpec(key, "AES"), new IvParameterSpec(iv));
++        return c;
++    }
++
++    private static byte[] hmac(byte[] key, byte[] data) throws GeneralSecurityException {
++        Mac mac = Mac.getInstance("HmacSHA256");
++        mac.init(new SecretKeySpec(key, "HmacSHA256"));
++        return mac.doFinal(data);
++    }
++
++    /** HKDF-Expand for one block (every output here is at most 32 bytes). Java 21 has no javax.crypto.KDF. */
++    private static byte[] expand(byte[] prk, String info, int length) throws GeneralSecurityException {
++        byte[] in = concat(info.getBytes(StandardCharsets.UTF_8), new byte[]{1});
++        return Arrays.copyOf(hmac(prk, in), length);
++    }
++
++    private static byte[] concat(byte[] a, byte[] b) {
++        byte[] r = Arrays.copyOf(a, a.length + b.length);
++        System.arraycopy(b, 0, r, a.length, b.length);
++        return r;
++    }
++
++    private static String base32Hex(byte[] in) {
++        StringBuilder sb = new StringBuilder();
++        int buffer = 0;
++        int bits = 0;
++        for (byte b : in) {
++            buffer = (buffer << 8) | (b & 0xff);
++            bits += 8;
++            while (bits >= 5) {
++                sb.append(BASE32_HEX[(buffer >> (bits - 5)) & 31]);
++                bits -= 5;
++            }
++        }
++        if (bits > 0) {
++            sb.append(BASE32_HEX[(buffer << (5 - bits)) & 31]);
++        }
++        return sb.toString();
++    }
++}
 diff --git a/src/main/java/ua/nanit/limbo/server/QueueControl.java b/src/main/java/ua/nanit/limbo/server/QueueControl.java
 new file mode 100644
-index 0000000..cfe4571
+index 0000000..821bf0d
 --- /dev/null
 +++ b/src/main/java/ua/nanit/limbo/server/QueueControl.java
 @@ -0,0 +1,131 @@
