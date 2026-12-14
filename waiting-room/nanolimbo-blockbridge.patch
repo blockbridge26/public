@@ -2274,7 +2274,7 @@ index 0000000..0ca733d
 +    }
 +}
 diff --git a/src/main/java/ua/nanit/limbo/world/DimensionRegistry.java b/src/main/java/ua/nanit/limbo/world/DimensionRegistry.java
-index a5fa8b6..af7d730 100644
+index a5fa8b6..f34d03c 100644
 --- a/src/main/java/ua/nanit/limbo/world/DimensionRegistry.java
 +++ b/src/main/java/ua/nanit/limbo/world/DimensionRegistry.java
 @@ -13,6 +13,11 @@
@@ -2289,7 +2289,7 @@ index a5fa8b6..af7d730 100644
   */
  
  package ua.nanit.limbo.world;
-@@ -29,138 +34,191 @@ import ua.nanit.limbo.server.data.NamespacedKey;
+@@ -29,138 +34,202 @@ import ua.nanit.limbo.server.data.NamespacedKey;
  
  import java.io.IOException;
  import java.io.InputStream;
@@ -2304,12 +2304,18 @@ index a5fa8b6..af7d730 100644
  @Getter
  public final class DimensionRegistry {
  
-+    /** How the PC app makes a group's data: JAR = read data/minecraft/** from the server jar, REPORTS = run Mojang's data generator (--reports). */
-+    public enum Source { JAR, REPORTS }
++    /**
++     * How the PC app makes a group's data: JAR = read data/minecraft/** from the server jar, REPORTS = run Mojang's data generator (--reports),
++     * JAR_REPORTS = both (1.20.5+: data and tags from the jar, plus the generator's registries.json for the numeric ids of the built-in
++     * registries — block, item, entity_type, ... — whose tags the client needs to load the data registries).
++     */
++    public enum Source { JAR, REPORTS, JAR_REPORTS }
 +
 +    /**
 +     * One data group = the protocol range that shares one codec. mojangId = the official release whose server jar the app reads.
-+     * registries = the synchronized registries sent to the client (names only); hasTags = 1.20.5+ also sends tags of these registries.
++     * registries = the synchronized registries sent to the client (names only); hasTags = 1.20.5+ also sends tags, like the vanilla server:
++     * of these registries and of every built-in registry (block, item, entity_type, ...). The client fails the configuration phase with
++     * "Missing tag" when data refers to a built-in tag it did not get (enchantments → #enchantable/..., dimension types → #infiniburn_...).
 +     */
 +    public record Group(String id, Version from, String mojangId, Source source, List<String> registries, boolean hasTags) { }
 +
@@ -2330,19 +2336,19 @@ index a5fa8b6..af7d730 100644
 +
 +    /** Newest first. A version uses the first group whose 'from' it reaches. 1.16-1.16.1 and older use the built-in codec (no group). */
 +    public static final List<Group> GROUPS = List.of(
-+            new Group("26_4", Version.V26_4, "26.4", Source.JAR, R_26_4, true),
-+            new Group("26_3", Version.V26_3, "26.3", Source.JAR, R_26_3, true),
-+            new Group("26_2", Version.V26_2, "26.2", Source.JAR, R_26_2, true),
-+            new Group("26_1", Version.V26_1, "26.1.2", Source.JAR, R_26_1, true),
-+            new Group("1_21_11", Version.V1_21_11, "1.21.11", Source.JAR, R_1_21_11, true),
-+            new Group("1_21_9", Version.V1_21_9, "1.21.10", Source.JAR, R_1_21_6, true),
-+            new Group("1_21_7", Version.V1_21_7, "1.21.8", Source.JAR, R_1_21_6, true),
-+            new Group("1_21_6", Version.V1_21_6, "1.21.6", Source.JAR, R_1_21_6, true),
-+            new Group("1_21_5", Version.V1_21_5, "1.21.5", Source.JAR, R_1_21_5, true),
-+            new Group("1_21_4", Version.V1_21_4, "1.21.4", Source.JAR, R_1_21_2, true),
-+            new Group("1_21_2", Version.V1_21_2, "1.21.3", Source.JAR, R_1_21_2, true),
-+            new Group("1_21", Version.V1_21, "1.21.1", Source.JAR, R_1_21, true),
-+            new Group("1_20_5", Version.V1_20_5, "1.20.6", Source.JAR, R_1_20_5, true),
++            new Group("26_4", Version.V26_4, "26.4", Source.JAR_REPORTS, R_26_4, true),
++            new Group("26_3", Version.V26_3, "26.3", Source.JAR_REPORTS, R_26_3, true),
++            new Group("26_2", Version.V26_2, "26.2", Source.JAR_REPORTS, R_26_2, true),
++            new Group("26_1", Version.V26_1, "26.1.2", Source.JAR_REPORTS, R_26_1, true),
++            new Group("1_21_11", Version.V1_21_11, "1.21.11", Source.JAR_REPORTS, R_1_21_11, true),
++            new Group("1_21_9", Version.V1_21_9, "1.21.10", Source.JAR_REPORTS, R_1_21_6, true),
++            new Group("1_21_7", Version.V1_21_7, "1.21.8", Source.JAR_REPORTS, R_1_21_6, true),
++            new Group("1_21_6", Version.V1_21_6, "1.21.6", Source.JAR_REPORTS, R_1_21_6, true),
++            new Group("1_21_5", Version.V1_21_5, "1.21.5", Source.JAR_REPORTS, R_1_21_5, true),
++            new Group("1_21_4", Version.V1_21_4, "1.21.4", Source.JAR_REPORTS, R_1_21_2, true),
++            new Group("1_21_2", Version.V1_21_2, "1.21.3", Source.JAR_REPORTS, R_1_21_2, true),
++            new Group("1_21", Version.V1_21, "1.21.1", Source.JAR_REPORTS, R_1_21, true),
++            new Group("1_20_5", Version.V1_20_5, "1.20.6", Source.JAR_REPORTS, R_1_20_5, true),
 +            new Group("1_20", Version.V1_20, "1.20.4", Source.JAR, R_1_19_4, false),
 +            new Group("1_19_4", Version.V1_19_4, "1.19.4", Source.JAR, R_1_19_4, false),
 +            new Group("1_19_1", Version.V1_19_1, "1.19.2", Source.REPORTS, R_1_19, false),
@@ -2481,24 +2487,29 @@ index a5fa8b6..af7d730 100644
 +        try {
 +            CompoundBinaryTag codec = readFile(dataDir().resolve("codec_" + g.id() + ".nbt"));
 +            CompoundBinaryTag tag = g.hasTags() ? readFile(dataDir().resolve("tags_" + g.id() + ".nbt")) : null;
-+            if (codec == null || (g.hasTags() && tag == null) || !isUsable(codec, g)) {
++            if (codec == null || (g.hasTags() && (tag == null || !hasBuiltInTags(tag))) || !isUsable(codec, g)) {
 +                return false;
 +            }
 +            codecs.put(g.id(), codec);
 +            if (tag != null) {
 +                tags.put(g.id(), tag);
-             }
++            }
 +            return true;
 +        } catch (IOException | RuntimeException e) {
 +            return false;
 +        }
 +    }
 +
++    /** 1.20.5+ tags must include the built-in registries' tags (files made before this rule lack them: the app makes them again). */
++    private static boolean hasBuiltInTags(CompoundBinaryTag tags) {
++        return tags.get("minecraft:block") instanceof CompoundBinaryTag && tags.get("minecraft:item") instanceof CompoundBinaryTag;
++    }
++
 +    private static boolean isUsable(CompoundBinaryTag codec, Group g) {
 +        for (String r : g.registries()) {
 +            if (!(codec.get("minecraft:" + r) instanceof CompoundBinaryTag)) {
 +                return false;
-+            }
+             }
 +        }
 +        return codec.getCompound("minecraft:dimension_type").getList("value").size() > 0;
 +    }
@@ -2595,7 +2606,7 @@ index a5fa8b6..af7d730 100644
      }
  
      @Nullable
-@@ -224,11 +282,12 @@ public final class DimensionRegistry {
+@@ -224,11 +293,12 @@ public final class DimensionRegistry {
          return function.apply(0, defaultDimension);
      }
  
@@ -2609,11 +2620,11 @@ index a5fa8b6..af7d730 100644
                  continue;
              }
  
-@@ -280,33 +339,12 @@ public final class DimensionRegistry {
+@@ -280,33 +350,12 @@ public final class DimensionRegistry {
          };
      }
  
-+    /** Tags for 1.20.5+ (only the synchronized data registries; empty when the data is missing). */
++    /** Tags for 1.20.5+ (synchronized data registries and built-in registries, as the vanilla server sends; empty when the data is missing). */
      @NonNull
      public Map<String, Map<String, List<Integer>>> createUpdateTags(@NonNull Version version) {
 -        if (version.moreOrEqual(Version.V26_3)) {
@@ -2649,10 +2660,10 @@ index a5fa8b6..af7d730 100644
      @NonNull
 diff --git a/src/main/java/ua/nanit/limbo/world/LimboDataGen.java b/src/main/java/ua/nanit/limbo/world/LimboDataGen.java
 new file mode 100644
-index 0000000..1f8ab62
+index 0000000..ae41ba3
 --- /dev/null
 +++ b/src/main/java/ua/nanit/limbo/world/LimboDataGen.java
-@@ -0,0 +1,458 @@
+@@ -0,0 +1,520 @@
 +/*
 + * BlockBridge addition to NanoLimbo (GPL-3.0-or-later), 2026-12-14.
 + *
@@ -2661,8 +2672,10 @@ index 0000000..1f8ab62
 + *
 + *   java -cp NanoLimbo.jar ua.nanit.limbo.world.LimboDataGen <group> <server.jar> <reportsDir|-> <outDir>
 + *
-+ * JAR groups (1.19.4+): reads data/minecraft/<registry>/**.json (and data/minecraft/tags/<registry>/**.json for 1.20.5+)
-+ * from the jar (the bundled inner jar for 1.18+ jars). REPORTS groups (1.16.2-1.19.2): the app first runs Mojang's data
++ * JAR groups (1.19.4-1.20.4): reads data/minecraft/<registry>/**.json from the jar (the bundled inner jar for 1.18+ jars).
++ * JAR_REPORTS groups (1.20.5+): the same, plus data/minecraft/tags/**.json, plus the data generator's reports/registries.json for
++ * the numeric ids of the built-in registries (block, item, ...). Tags are written like the vanilla server sends them: every
++ * synchronized registry and every built-in registry that has tags. REPORTS groups (1.16.2-1.19.2): the app first runs Mojang's data
 + * generator (--reports) and passes its reports folder. 1.16.2-1.17.1 reports have no dimension types, so those groups get
 + * our own single dimension (the end). Writes codec_<group>.nbt (and tags_<group>.nbt) in the same format the waiting room
 + * reads (gzip NBT: {"minecraft:<registry>": {type, value: [{name, id, element}]}}), entries sorted by name, ids in order.
@@ -2765,8 +2778,15 @@ index 0000000..1f8ab62
 +            throw new IOException("unknown group " + groupId);
 +        }
 +        Map<String, byte[]> files; // "minecraft/<registry>/<name>.json" or "tags/<registry>/<name>.json" → bytes
-+        if (g.source() == DimensionRegistry.Source.JAR) {
++        Map<String, Map<String, Integer>> builtInIds = Map.of(); // built-in registry → entry name → numeric id (from reports/registries.json)
++        if (g.source() == DimensionRegistry.Source.JAR || g.source() == DimensionRegistry.Source.JAR_REPORTS) {
 +            files = readJar(serverJar, g);
++            if (g.source() == DimensionRegistry.Source.JAR_REPORTS) {
++                if (reports == null) {
++                    throw new IOException("reports folder needed for " + groupId);
++                }
++                builtInIds = readBuiltInIds(reports.resolve("registries.json"));
++            }
 +        } else {
 +            if (reports == null) {
 +                throw new IOException("reports folder needed for " + groupId);
@@ -2826,7 +2846,7 @@ index 0000000..1f8ab62
 +        Files.createDirectories(outDir);
 +        write(outDir.resolve("codec_" + g.id() + ".nbt"), codec.build());
 +        if (g.hasTags()) {
-+            write(outDir.resolve("tags_" + g.id() + ".nbt"), tags(files, g, ids));
++            write(outDir.resolve("tags_" + g.id() + ".nbt"), tags(files, g, ids, builtInIds));
 +        }
 +    }
 +
@@ -2860,14 +2880,26 @@ index 0000000..1f8ab62
 +        return CompoundBinaryTag.builder().putString("name", "minecraft:the_end").putInt("id", 0).put("element", e.build()).build();
 +    }
 +
-+    /** Tags of the synchronized registries: names resolved to the ids above (nested #tags expanded, optional entries skipped if absent). */
-+    private static CompoundBinaryTag tags(Map<String, byte[]> files, DimensionRegistry.Group g, Map<String, Map<String, Integer>> ids) {
-+        CompoundBinaryTag.Builder out = CompoundBinaryTag.builder();
++    /**
++     * Tags as the vanilla server sends them: of the synchronized registries (ids above) and of the built-in registries (ids from the
++     * data generator). Names resolved to ids, nested #tags expanded, optional entries skipped if absent.
++     */
++    private static CompoundBinaryTag tags(Map<String, byte[]> files, DimensionRegistry.Group g, Map<String, Map<String, Integer>> ids,
++                                          Map<String, Map<String, Integer>> builtInIds) {
++        Map<String, Map<String, Integer>> all = new TreeMap<>(builtInIds);
++        all.putAll(ids); // a synchronized registry is never a built-in one; if it were, the data ids win
 +        for (String reg : g.registries()) {
++            all.putIfAbsent(reg, Map.of());
++        }
++        if (builtInIds.isEmpty() || !builtInIds.containsKey("block") || !builtInIds.containsKey("item")) {
++            throw new IllegalStateException("registries.json has no built-in registries");
++        }
++        CompoundBinaryTag.Builder out = CompoundBinaryTag.builder();
++        for (String reg : all.keySet()) {
 +            Map<String, JsonObject> defs = new TreeMap<>();
 +            String pre = "tags/" + reg + "/";
 +            for (Map.Entry<String, byte[]> f : files.entrySet()) {
-+                if (f.getKey().startsWith(pre)) {
++                if (f.getKey().startsWith(pre) && ownerOf(f.getKey(), all.keySet()).equals(reg)) {
 +                    String name = "minecraft:" + f.getKey().substring(pre.length(), f.getKey().length() - 5);
 +                    defs.put(name, JsonParser.parseString(new String(f.getValue(), StandardCharsets.UTF_8)).getAsJsonObject());
 +                }
@@ -2875,7 +2907,7 @@ index 0000000..1f8ab62
 +            if (defs.isEmpty()) {
 +                continue;
 +            }
-+            Map<String, Integer> regIds = ids.getOrDefault(reg, Map.of());
++            Map<String, Integer> regIds = all.get(reg);
 +            CompoundBinaryTag.Builder regTags = CompoundBinaryTag.builder();
 +            for (String name : defs.keySet()) {
 +                LinkedHashSet<Integer> resolved = new LinkedHashSet<>();
@@ -2889,6 +2921,37 @@ index 0000000..1f8ab62
 +            out.put("minecraft:" + reg, regTags.build());
 +        }
 +        return out.build();
++    }
++
++    /** The registry a tag file belongs to: the longest registry name it starts with ("tags/worldgen/biome/x" → worldgen/biome). */
++    private static String ownerOf(String key, Set<String> registries) {
++        String best = "";
++        for (String r : registries) {
++            if (key.startsWith("tags/" + r + "/") && r.length() > best.length()) {
++                best = r;
++            }
++        }
++        return best;
++    }
++
++    /** reports/registries.json: {"minecraft:block": {"entries": {"minecraft:stone": {"protocol_id": 1}, ...}}, ...} → block → name → id. */
++    private static Map<String, Map<String, Integer>> readBuiltInIds(Path file) throws IOException {
++        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) > MAX_TOTAL) {
++            throw new IOException("no registries.json");
++        }
++        JsonObject root = JsonParser.parseString(Files.readString(file, StandardCharsets.UTF_8)).getAsJsonObject();
++        Map<String, Map<String, Integer>> out = new TreeMap<>();
++        for (Map.Entry<String, JsonElement> r : root.entrySet()) {
++            if (!r.getKey().startsWith("minecraft:") || !r.getValue().isJsonObject() || !r.getValue().getAsJsonObject().has("entries")) {
++                continue;
++            }
++            Map<String, Integer> entries = new HashMap<>();
++            for (Map.Entry<String, JsonElement> e : r.getValue().getAsJsonObject().getAsJsonObject("entries").entrySet()) {
++                entries.put(e.getKey(), e.getValue().getAsJsonObject().get("protocol_id").getAsInt());
++            }
++            out.put(r.getKey().substring("minecraft:".length()), entries);
++        }
++        return out;
 +    }
 +
 +    private static void resolve(String tag, Map<String, JsonObject> defs, Map<String, Integer> regIds, Set<Integer> out, Set<String> seen) {
@@ -2994,8 +3057,11 @@ index 0000000..1f8ab62
 +        if (!path.endsWith(".json")) {
 +            return false;
 +        }
++        if (g.hasTags() && path.startsWith("tags/")) {
++            return true; // which registries' tags are sent is decided once the built-in registries are known
++        }
 +        for (String reg : g.registries()) {
-+            if (path.startsWith("minecraft/" + reg + "/") || (g.hasTags() && path.startsWith("tags/" + reg + "/"))) {
++            if (path.startsWith("minecraft/" + reg + "/")) {
 +                return true;
 +            }
 +        }
@@ -3044,9 +3110,16 @@ index 0000000..1f8ab62
 +        return out;
 +    }
 +
++    /** Before 1.21 these built-in registries kept their tags in plural folders (tags/blocks/...); 1.21 renamed them to the registry name. */
++    private static final Map<String, String> OLD_TAG_FOLDERS = Map.of("blocks", "block", "items", "item", "entity_types", "entity_type",
++            "fluids", "fluid", "game_events", "game_event");
++
 +    private static String keyOf(String zipName) {
 +        if (zipName.startsWith("data/minecraft/tags/")) {
-+            return "tags/" + zipName.substring("data/minecraft/tags/".length());
++            String rest = zipName.substring("data/minecraft/tags/".length());
++            int slash = rest.indexOf('/');
++            String renamed = slash > 0 ? OLD_TAG_FOLDERS.get(rest.substring(0, slash)) : null;
++            return "tags/" + (renamed == null ? rest : renamed + rest.substring(slash));
 +        }
 +        if (zipName.startsWith("data/minecraft/")) {
 +            return "minecraft/" + zipName.substring("data/minecraft/".length());
