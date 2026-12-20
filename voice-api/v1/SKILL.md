@@ -199,7 +199,7 @@ ws.onclose = (event) => {
 | `vauthoff` | BlockBridge server → client | `unverified` | Game-address verification is unavailable right now (try again later). |
 | `vauth` | BlockBridge server → client | `unverified` | Verification address. When the user joins this address (host) in Minecraft, the BlockBridge server checks the account with Mojang's session check (hasJoined). Closes with 4412 when it expires. |
 | `vseen` | BlockBridge server → client | `unverified` | First join received: joining the same address once more completes the check (two joins, to prevent fraud). |
-| `msdone` | Client → BlockBridge server | `unverified` | Sends the one-time proof that the web window used for the Microsoft-account check (the BlockBridge web address) handed to this page via postMessage. If it matches, verified follows; if not, there is no reply (up to 10 times per connection). Only the BlockBridge web page can create the proof, so external clients have no use for it. |
+| `msdone` | Client → BlockBridge server | `unverified` | Sent by the web page after it returns to the same tab from the Microsoft-account check. The page makes the proof itself before leaving, keeps it in sessionStorage, and gives the check address only its SHA-256; when the check ends, the BlockBridge server holds the checked account under that hash for 3 minutes. A new connection that sends the proof gets verified if it matches (no code from msauth is needed); if it does not match or nothing is held, there is no reply (up to 10 times per connection). External clients have no use for it. |
 | `verified` | BlockBridge server → client | `unverified` | Account check complete. This device key is now registered to that account (UUID) (only for this connection if remember:false). |
 | `acct` | BlockBridge server → client | `idle` | Authenticated account. servers follows. |
 | `servers` | BlockBridge server → client | `idle` `claim` | Minecraft servers the plugin reports this account is currently on. Sent when it changes and every 5 seconds. |
@@ -406,7 +406,7 @@ Example:
 
 Phases: `unverified`
 
-Sends the one-time proof that the web window used for the Microsoft-account check (the BlockBridge web address) handed to this page via postMessage. If it matches, verified follows; if not, there is no reply (up to 10 times per connection). Only the BlockBridge web page can create the proof, so external clients have no use for it.
+Sent by the web page after it returns to the same tab from the Microsoft-account check. The page makes the proof itself before leaving, keeps it in sessionStorage, and gives the check address only its SHA-256; when the check ends, the BlockBridge server holds the checked account under that hash for 3 minutes. A new connection that sends the proof gets verified if it matches (no code from msauth is needed); if it does not match or nothing is held, there is no reply (up to 10 times per connection). External clients have no use for it.
 
 | Field | Type | Required | Constraints | Description |
 | --- | --- | --- | --- | --- |

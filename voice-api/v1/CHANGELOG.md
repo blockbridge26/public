@@ -8,6 +8,12 @@ Notable changes to Voice API v1, newest first. Until the official launch, v1 may
 | --- | --- | --- |
 | v1 | 2026-11-29 | `/voice/v1/ws` |
 
+## 2026-12-20
+
+### Changed
+
+- `msdone` (client → BlockBridge server, unverified phase): the Microsoft-account check no longer opens a pop-up window. The voice web page moves its own tab to the check and comes back. Before leaving, the page makes the proof itself and keeps it in sessionStorage (the check address gets only its SHA-256); when the check ends, the BlockBridge server holds the checked account under that hash for 3 minutes, and the new connection sends the proof as before. No `msauth` code is needed for this path. The message shape is unchanged. Nothing else changed.
+
 ## 2026-12-03
 
 ### Added
