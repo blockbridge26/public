@@ -58,6 +58,14 @@ ws.onmessage = (event) => {
   }
 }
 
+// Refused before the WebSocket opened (HTTP 403, 404, 429) or no network: Node.js may report
+// only 'error' here, without 'close', so handle both.
+ws.onerror = (event) => {
+  if (isDone) return
+  console.error('closed: ' + (event.message || 'the connection was refused'))
+  process.exit(1)
+}
+
 ws.onclose = (event) => {
   if (!isDone) console.error('closed: ' + event.code + ' ' + event.reason)
   process.exit(isDone ? 0 : 1)

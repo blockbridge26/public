@@ -22,7 +22,7 @@
 | [voice-api/](voice-api/) | 음성 공개 API: 버전별 문서, AI 스킬 파일, 변경 기록, 돌려 볼 수 있는 예제. 지금 버전: [v1](voice-api/v1/) | CC BY 4.0 (예제: MIT) |
 | [resourcepack/](resourcepack/) | 리소스팩 기본 파일 (준비 중) | MIT |
 | [shaders/](shaders/) | 셰이더 기본 파일 (준비 중) | MIT |
-| [plugin/](plugin/) | 블록브릿지 서버 플러그인(BlockBridge.jar)과 SHA-256 값 — 누구나 무료, 소스 비공개 | 무료 사용 (plugin/README.ko.md 참고) |
+| [plugin/](plugin/) | 블록브릿지 플러그인(BlockBridge.jar, 마인크래프트 서버용)과 SHA-256 값 — 누구나 무료, 소스 비공개 | 무료 사용 (plugin/README.ko.md 참고) |
 | [waiting-room/](waiting-room/README.ko.md) | 블록브릿지 대기실 소스: NanoLimbo 에 얹은 변경(패치 하나)과 만드는 법 | GPL-3.0 |
 
 음성 API 는 이 순서로 읽어 보세요.

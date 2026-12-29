@@ -8,6 +8,25 @@ Notable changes to Voice API v1, newest first. Until the official launch, v1 may
 | --- | --- | --- |
 | v1 | 2026-11-29 | `/voice/v1/ws` |
 
+## 2026-12-24
+
+### Fixed
+
+- The BlockBridge server now also sends WebSocket pings while waiting for game-address verification (`unverified`) and for a push-to-talk pair request (`pair`). Before, these phases had no pings, so a quiet connection could be dropped on the way.
+
+- Quick start examples: when the connection was refused, the Node.js example ended silently with exit code 0 and the Python example printed a long traceback. Both now print the reason on one line and exit with 1.
+
+### Documentation
+
+- Added two limits that already existed to the limits table: `unverifiedPerNet` (4414 beyond it) and `vauthWaitMs` (4412 after it). The values are unchanged.
+- Corrected to match the actual behavior: when `acct` and `servers` arrive even without `fresh`, removal of registrations after long disuse and why `sign` should always carry `pub`, the `who` for this device itself, `me` after the player leaves the game, audio frames dropped without a reply, and what `/bb voice unlink` disconnects.
+
+## 2026-12-23
+
+### Changed
+
+- `msdone` now requires `k`: the `#msk=` value from the address you return to after the Microsoft check. Only the browser that finished the check can claim the result.
+
 ## 2026-12-20
 
 ### Changed

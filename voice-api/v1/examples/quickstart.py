@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from websockets.asyncio.client import connect
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
 URL = os.environ.get("BB_VOICE_URL", "wss://voice.blockbrg.com/voice/v1/ws")
 
@@ -86,4 +86,8 @@ if __name__ == "__main__":
     if not re.fullmatch(r"[A-Za-z0-9_]{3,16}", name):
         print("usage: python quickstart.py <MinecraftName>", file=sys.stderr)
         sys.exit(2)
-    sys.exit(asyncio.run(main(name)))
+    try:
+        sys.exit(asyncio.run(main(name)))
+    except (InvalidHandshake, OSError) as err:  # refused before the WebSocket opened (HTTP 403, 404, 429) or no network
+        print(f"closed: {err}", file=sys.stderr)
+        sys.exit(1)

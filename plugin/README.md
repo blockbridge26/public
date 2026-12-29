@@ -2,23 +2,23 @@
 
 **English** · [한국어](README.ko.md)
 
-The same server plugin file that the BlockBridge PC app puts into a Minecraft server.
+The same plugin file that the BlockBridge PC app puts into a Minecraft server.
 
 ## Free for everyone
 
 - This plugin is free. Anyone may download it and use it on their own Minecraft server, without a BlockBridge account and independently of the BlockBridge service.
-- Features that need the BlockBridge service (such as web voice chat, which goes through BlockBridge's servers) work only on Minecraft servers opened with BlockBridge.
-- In the BlockBridge PC app, this plugin is optional too. When it is turned off, the PC app does not put this file into the server.
+- Features that need the BlockBridge service (such as web voice chat, which goes through the BlockBridge server) work only on Minecraft servers opened with BlockBridge.
+- In the BlockBridge PC app, this plugin is optional too. When it is turned off, the PC app does not put this file into the Minecraft server.
 - The source code is not published.
 
 ## Files
 
 | File | Contents |
 | --- | --- |
-| [BlockBridge.jar](BlockBridge.jar) | The plugin file. Put it in the `plugins` folder of a Paper, Purpur or Folia server |
+| [BlockBridge.jar](BlockBridge.jar) | The plugin file. Put it in the `plugins` folder of a Paper, Purpur or Folia Minecraft server |
 | [BlockBridge.jar.sha256](BlockBridge.jar.sha256) | SHA-256 value for checking the file |
 
-SHA-256: `5ad4e6e31c0f86d17a6f427853f24928b248b1380a742989530d1aa14e40b31d`
+SHA-256: `ee1b84bb152647610ff992b951e6fee4dc2b5d907819285c09f3b38f0348a68b`
 
 To check that your download is the same file:
 

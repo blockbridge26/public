@@ -6,7 +6,7 @@ The public protocol for clients that join BlockBridge voice chat — Minecraft (
 
 - When you hand the work to an AI, give it [SKILL.md](SKILL.md) in this folder (the AI skill file; Korean: [SKILL.ko.md](SKILL.ko.md)).
 - Changes are recorded in [CHANGELOG.md](CHANGELOG.md).
-- The message, field, limit and close-code tables are generated from the same definition file the BlockBridge server uses to validate messages, so the tables and the BlockBridge server's behavior always match.
+- The message, field, limit and close-code tables are generated from the same definition file the BlockBridge server uses to validate messages. Limits may change, so rely on the names and values in the [limits table](#rate-limits-and-size-limits) rather than on numbers in the text.
 
 ## Contents
 
@@ -33,7 +33,7 @@ The public protocol for clients that join BlockBridge voice chat — Minecraft (
 
 ## Quick start
 
-The smallest complete connection. It creates a new device key and registers it with `remember:false` (nothing is stored anywhere), verifies a Minecraft account through a game address, prints the Minecraft servers that account is on, and exits. The automated tests of the BlockBridge repository run both examples end to end against a test BlockBridge server.
+The smallest complete connection. It creates a new device key and registers it with `remember:false` (nothing is stored; the BlockBridge server keeps it only in memory for a while), verifies a Minecraft account through a game address, prints the Minecraft servers that account is on, and exits. The automated tests of the BlockBridge repository run both examples end to end against a test BlockBridge server.
 
 | | Node.js | Python |
 | --- | --- | --- |
@@ -43,7 +43,7 @@ The smallest complete connection. It creates a new device key and registers it w
 
 1. Every text message received is printed on one line as `<- {…}`.
 2. When `Join this address in Minecraft (Java Edition): …` appears, join that address from Minecraft (Java Edition). When `vseen` arrives, join the same address once more.
-3. When `servers` arrives, the list is printed and the program exits with code 0. If the connection closes before that, the close code is printed and it exits with 1.
+3. When `servers` arrives, the list is printed and the program exits with code 0. If the connection closes before that, the close code is printed (or the reason, if the connection is refused with HTTP 403, 404 or 429) and it exits with 1.
 4. The `BB_VOICE_URL` environment variable overrides the endpoint (for testing).
 
 A real client goes further: it keeps the key in the operating system's secure storage, registers with `remember:true` and reconnects with `kid` from then on, sends `pick` for the Minecraft server the user chose from `servers`, shows `claim` to the user and sends `allow` only if the user allows it, and after `hello` sends and receives audio frames.
@@ -111,6 +111,14 @@ ws.onmessage = (event) => {
   }
 }
 
+// Refused before the WebSocket opened (HTTP 403, 404, 429) or no network: Node.js may report
+// only 'error' here, without 'close', so handle both.
+ws.onerror = (event) => {
+  if (isDone) return
+  console.error('closed: ' + (event.message || 'the connection was refused'))
+  process.exit(1)
+}
+
 ws.onclose = (event) => {
   if (!isDone) console.error('closed: ' + event.code + ' ' + event.reason)
   process.exit(isDone ? 0 : 1)
@@ -140,7 +148,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from websockets.asyncio.client import connect
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
 URL = os.environ.get("BB_VOICE_URL", "wss://voice.blockbrg.com/voice/v1/ws")
 
@@ -208,7 +216,11 @@ if __name__ == "__main__":
     if not re.fullmatch(r"[A-Za-z0-9_]{3,16}", name):
         print("usage: python quickstart.py <MinecraftName>", file=sys.stderr)
         sys.exit(2)
-    sys.exit(asyncio.run(main(name)))
+    try:
+        sys.exit(asyncio.run(main(name)))
+    except (InvalidHandshake, OSError) as err:  # refused before the WebSocket opened (HTTP 403, 404, 429) or no network
+        print(f"closed: {err}", file=sys.stderr)
+        sys.exit(1)
 ```
 
 ## Authentication flow
@@ -251,8 +263,9 @@ sequenceDiagram
 
 1. Connect → put the stored `kid` in `auth`.
 2. The BlockBridge server sends a new challenge for every connection. A challenge is single use and short lived.
-3. Send `sign`; it is verified with the registered public key. On success you get `acct` and `servers` (a newly opened screen, `fresh:true`) or `hello` right away (a connection coming back after a drop).
+3. Send `sign`; it is verified with the registered public key. On success you get `acct` and `servers` (a newly opened screen, `fresh:true`) or `hello` right away (a connection coming back after a drop). Even without `fresh` you get `acct` and `servers` if the player left the game meanwhile, or the Minecraft server or the BlockBridge server restarted. Handle both cases.
 4. A wrong signature, an expired challenge or a public key different from the registered one closes with 4408. Repeated failures block that device key and IP for a while (4414).
+5. The registration of a device that has not been used for a long time is removed (BlockBridge sets the period, and it may change). Using a removed `kid` without `pub` gets 4408. If you always send `pub` in `sign`, you get `keyok` instead of 4408 in that case and can redo game-address verification with the same key.
 
 ```mermaid
 sequenceDiagram
@@ -316,9 +329,10 @@ The list (`servers`) contains only the Minecraft servers the plugin reports this
 - The web page (browser) connects with the voice web address as its Origin. Connections with any other site's Origin are refused with HTTP 403.
 - A mod connects without an Origin header. Do not send Origin. The `client` value of the first message, `auth`, must match the Origin (Origin present = `web`, absent = `mod`).
 - A mod puts its name in `mod` (letters, digits, space and `._-`, up to 32 characters). The name appears as **모드(name)** in game chat notices and the device list.
-- One person (Minecraft account) can connect up to 2 devices to one Minecraft server, web and mods combined. A third device is closed with 4419.
+- One person (Minecraft account) can connect up to `devicesPerPlayer` devices to one Minecraft server, web and mods combined. Any further device is closed with 4419.
 - Mods have the same limits as the web page; being a mod gives neither more nor less.
-- The BlockBridge server sends a WebSocket ping every `pingMs`. Let your WebSocket library answer with pong (most do it automatically). Without an answer the connection is dropped.
+- Once the device key is checked (also while waiting for game-address verification), the BlockBridge server sends a WebSocket ping every `pingMs`. Let your WebSocket library answer with pong (most do it automatically). Without an answer the connection is dropped.
+- When the player leaves the game, the connection stays open and `me` arrives with `online` set to `false`. When the Minecraft server stops, the connection closes with 4410. After the Minecraft server is back and the player has joined again, reconnecting starts from the `servers` list.
 
 | Version | Released | Path |
 | --- | --- | --- |
@@ -329,7 +343,7 @@ The list (`servers`) contains only the Minecraft servers the plugin reports this
 This client kind is used by a small Windows program made by BlockBridge (the push-to-talk helper) and by the BlockBridge PC app. Even while the Minecraft window is in front, it detects whether one chosen key is held and tells the same player's voice web page. Audio and the microphone are handled by the voice web page. Neither program has a settings window; pairing, changing the key and unpairing all happen in the voice web page.
 
 - Only the state of the one chosen key is checked at short intervals (Windows `GetAsyncKeyState`). No global keyboard hook is used, and no other key input is read or recorded.
-- It is not an audio device. It can neither send nor receive audio frames, and the only messages it can send are `ptt`, `pttcfg` and `unlink`. So it does not count toward the 2-device limit (`devicesPerPlayer`); one person can register `pttPerPlayer` of them (helper and PC app combined). Pairing a new one closes the previous one with 4416.
+- It is not an audio device. It can neither send nor receive audio frames, and the only messages it can send are `ptt`, `pttcfg` and `unlink`. So it does not count toward the audio device limit (`devicesPerPlayer`); one person can register `pttPerPlayer` of them (helper and PC app combined). Pairing a new one closes the previous one with 4416.
 - Pairing: the device sends `auth` (`"client":"ptt"`, no Origin) and `sign` with a new key → `pairneed` → the device's single-use request `{"t":"pairreq","rid","sig","src"}` (`sig` signs `pairPayload` with the same key) → `pairwait` → the device opens the voice web address with `?ptt=<rid>.<sig>` in this PC's default browser → the authenticated voice web page (`idle` or `live`) checks the request with `pttreq`, and if the person allows it, `pttpair` (`allow:true`) → `paired` to the device → `pttok`. There is no game-address verification, because only a voice web page already verified as that player can confirm it.
 - A pair request lives only for `pttPairTtlMs` and is used once. It is bound to the first player who checks it, so other players' voice web pages cannot confirm it, and it is accepted only when the device and the voice web page are confirmed to share a public IP (/64 for IPv6). If they differ, or IPv4 and IPv6 are mixed and cannot be confirmed, it is refused. Rejecting closes the device connection with 4416; expiry closes it with 4412.
 - Reconnecting works like any other device: sign the challenge with the stored `kid`. The same key connected from two different IPs at once gets 4417; reconnecting from the same IP gets 4409. Using a device key as web or mod, or the other way round, gets 4408.
@@ -342,7 +356,7 @@ Every text message is JSON, and `t` tells the type. Unknown types, fields and va
 
 | Type | Direction | Phases | Description |
 | --- | --- | --- | --- |
-| `auth` | Client → BlockBridge server | `auth` | First message, sent within 5 seconds of connecting. Announces the client kind and version and, if any, the device key fingerprint. |
+| `auth` | Client → BlockBridge server | `auth` | First message, sent within authWaitMs of connecting. Tells the client kind and version and, if there is one, the device key fingerprint. |
 | `challenge` | BlockBridge server → client | `sign` | Single-use challenge, new for every connection. The client signs 'bb-voice-v1\|'+host+'\|'+nonce with its private key and sends it as sign. |
 | `sign` | Client → BlockBridge server | `sign` | Challenge signature. A known device is verified with its registered public key; a new device with the public key sent here (which also proves possession of that key). |
 | `keyok` | BlockBridge server → client | `unverified` | The new device key was accepted. Next, send the game nickname with vauth to get a verification address. |
@@ -352,26 +366,26 @@ Every text message is JSON, and `t` tells the type. Unknown types, fields and va
 | `vauthoff` | BlockBridge server → client | `unverified` | Game-address verification is unavailable right now (try again later). |
 | `vauth` | BlockBridge server → client | `unverified` | Verification address. When the user joins this address (host) in Minecraft, the BlockBridge server checks the account with Mojang's session check (hasJoined). Closes with 4412 when it expires. |
 | `vseen` | BlockBridge server → client | `unverified` | First join received: joining the same address once more completes the check (two joins, to prevent fraud). |
-| `msdone` | Client → BlockBridge server | `unverified` | Sent by the web page after it returns to the same tab from the Microsoft-account check. The page makes the proof itself before leaving, keeps it in sessionStorage, and gives the check address only its SHA-256; when the check ends, the BlockBridge server holds the checked account under that hash for 3 minutes. A new connection that sends the proof gets verified if it matches (no code from msauth is needed); if it does not match or nothing is held, there is no reply (up to 10 times per connection). External clients have no use for it. |
-| `verified` | BlockBridge server → client | `unverified` | Account check complete. This device key is now registered to that account (UUID) (only for this connection if remember:false). |
-| `acct` | BlockBridge server → client | `idle` | Authenticated account. servers follows. |
-| `servers` | BlockBridge server → client | `idle` `claim` | Minecraft servers the plugin reports this account is currently on. Sent when it changes and every 5 seconds. |
-| `pick` | Client → BlockBridge server | `idle` | Choose a server. hello follows directly if it was approved before; claim if it is the first time. |
-| `claim` | BlockBridge server → client | `claim` | Server seen for the first time: show the server and player names and ask the user to allow or deny (whether the microphone may be handed to it). |
-| `allow` | Client → BlockBridge server | `claim` | Allow. This device remembers the server and connects right away. |
+| `msdone` | Client → BlockBridge server | `unverified` | Sent by the web page after it returns to the same tab from the Microsoft-account check. The page makes the proof itself before leaving, keeps it in sessionStorage, and gives the check address only its SHA-256; when the check ends, the BlockBridge server gives a one-time value (k) only to the browser that finished the check, after the # of the return address, and holds the checked account for 3 minutes under the hash combined with k. A new connection that sends both the proof and k gets verified if it matches (no code from msauth is needed); if it does not match or nothing is held, there is no reply (up to 10 times per connection). External clients have no use for it. |
+| `verified` | BlockBridge server → client | `unverified` | Genuine account confirmed. This device key is now registered to that account (UUID) (with remember:false it is not stored, only kept in BlockBridge server memory for a while). |
+| `acct` | BlockBridge server → client | `idle` | Authenticated account. `servers` follows. |
+| `servers` | BlockBridge server → client | `idle` `claim` | The Minecraft server the plugin reports this account is currently on (the most recently joined one if there are several). Sent when you enter the list and when it changes. |
+| `pick` | Client → BlockBridge server | `idle` | Choose a Minecraft server. hello follows directly if it was approved before; claim if it is the first time. If the entry is no longer in the list, the updated `servers` arrives. |
+| `claim` | BlockBridge server → client | `claim` | Minecraft server seen for the first time: show the Minecraft server name and the player name and ask the user to allow or deny (whether the microphone may be handed to it). Without an answer within claimTtlMs, denied arrives. |
+| `allow` | Client → BlockBridge server | `claim` | Allow. This device remembers the Minecraft server and connects right away. |
 | `deny` | Client → BlockBridge server | `claim` | Deny. Back to the list. |
 | `approved` | BlockBridge server → client | `claim` | Approval received. hello follows shortly. |
-| `denied` | BlockBridge server → client | `idle` `claim` | Denied or timed out (or another device of the same person is confirming that server). Back to the list. |
-| `hello` | BlockBridge server → client | `idle` `claim` `live` | Connected to the server's voice. |
+| `denied` | BlockBridge server → client | `idle` `claim` | Denied or timed out (or another device of the same person is confirming that Minecraft server). Back to the list. |
+| `hello` | BlockBridge server → client | `idle` `claim` `live` | Connected to the voice of the Minecraft server. |
 | `me` | BlockBridge server → client | `live` | My state (only when it changes). |
-| `who` | BlockBridge server → client | `live` | A person connected to the same server voice (each time someone joins). |
+| `who` | BlockBridge server → client | `live` | A person connected to the voice of the same Minecraft server. On connecting you get one for everyone already there, then one each time someone joins. This device itself also arrives once (its sid equals the sid in hello). |
 | `gone` | BlockBridge server → client | `live` | That connection left. |
 | `talk` | BlockBridge server → client | `live` | People currently talking whom I actually hear (only when it changes). |
 | `pvs` | BlockBridge server → client | `live` | Per-person volume (values I set; only when it changes). |
 | `pv` | Client → BlockBridge server | `live` | Change a per-person volume (passed to the plugin so it matches the in-game setting). Snapped to the steps 0, 20, 40, 60, 80, 100, 125, 150, 200. |
 | `role` | Client → BlockBridge server | `live` | Role of this device. Two devices of the same person never share a role (the device that sets it last wins). |
 | `role` | BlockBridge server → client | `live` | Another device took a role, so this device's role changed. |
-| `leave` | Client → BlockBridge server | `live` | Leave the server voice and go back to the list (closes with 4418; authentication is kept). Reconnect with fresh:true. |
+| `leave` | Client → BlockBridge server | `live` | Leave the voice of the Minecraft server and go back to the list (closes with 4418; authentication is kept). Reconnect with fresh:true. |
 | `hud` | Client → BlockBridge server | `live` | Whether to show the in-game microphone indicator (mic HUD) and where. The BlockBridge server does not store it; it keeps it in memory only and passes it to the Minecraft server plugin. Send it again on every connection. |
 | `lvl` | Client → BlockBridge server | `live` | Microphone input level step (the bar meter in the in-game microphone indicator). Send it only when it changes (never repeat the same value), up to about 4 times per second. Only the device with the speaking role is used. The BlockBridge server does not store or log it; it only passes it in memory to the Minecraft server plugin. Send 0 when the microphone is off or unavailable. |
 | `unlink` | Client → BlockBridge server | `idle` `claim` `live` `ptt` | Unregister this device (closes with 4416). The client deletes its private key too. A push-to-talk device also uses this to remove its own pairing. |
@@ -396,7 +410,7 @@ Every text message is JSON, and `t` tells the type. Unknown types, fields and va
 
 Phases: `auth`
 
-First message, sent within 5 seconds of connecting. Announces the client kind and version and, if any, the device key fingerprint.
+First message, sent within authWaitMs of connecting. Tells the client kind and version and, if there is one, the device key fingerprint.
 
 | Field | Type | Required | Constraints | Description |
 | --- | --- | --- | --- | --- |
@@ -405,7 +419,7 @@ First message, sent within 5 seconds of connecting. Announces the client kind an
 | `mod` | string (`string`) | Optional | max 32 chars / pattern `^[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}$` | Mod name (required when client is mod; not sent for web). Shown in game chat and in the device list |
 | `ver` | string (`string`) | Required | max 24 chars / pattern `^[0-9A-Za-z.+_-]{1,24}$` | The client's own version (e.g. 1.0.3) |
 | `kid` | string (`string`) | Optional | max 43 chars / pattern `^[A-Za-z0-9_-]{43}$` | Fingerprint of the stored device key. Omit for a new device |
-| `fresh` | boolean (`bool`) | Optional | — | true = the screen or game was newly opened (start from the server list). false/absent = the same screen coming back right after a disconnect (straight back to the same server) |
+| `fresh` | boolean (`bool`) | Optional | — | true = the screen or game was newly opened (start from the list of Minecraft servers). false/absent = the same screen coming back right after a disconnect (straight to hello on the same Minecraft server). If the player left the game meanwhile, or the Minecraft server or the BlockBridge server restarted, `acct` and `servers` arrive even with false |
 
 Example:
 
@@ -439,8 +453,8 @@ Challenge signature. A known device is verified with its registered public key; 
 | Field | Type | Required | Constraints | Description |
 | --- | --- | --- | --- | --- |
 | `sig` | string (`string`) | Required | max 86 chars / pattern `^[A-Za-z0-9_-]{86}$` | ECDSA P-256 / SHA-256 signature in P1363 format (r‖s, 64 bytes), base64url |
-| `pub` | string (`string`) | Optional | max 200 chars / pattern `^[A-Za-z0-9_-]{60,200}$` | Public key SPKI (DER) base64url. Required for a new device (no kid or unknown kid). Sending a different public key for a known kid fails |
-| `remember` | boolean (`bool`) | Optional | — | false = shared PC: the BlockBridge server does not store this device (forgotten when the connection ends). Meaningful only for a new device. The push-to-talk helper is always stored regardless of this value |
+| `pub` | string (`string`) | Optional | max 200 chars / pattern `^[A-Za-z0-9_-]{60,200}$` | Public key, SPKI (DER) in base64url. Required for a new device (no kid or an unknown kid). A known device leaves it out or sends the registered public key (a different one fails). If you always send it along with kid, a key whose registration is gone gets keyok instead of 4408 and can be verified again right away |
+| `remember` | boolean (`bool`) | Optional | — | false = shared PC: the BlockBridge server does not store this device (kept in memory only, for 6 hours after a disconnect so the device can reconnect, then forgotten). Meaningful only for a new device. The push-to-talk helper is always stored regardless of this value |
 
 Example:
 
@@ -559,23 +573,24 @@ Example:
 
 Phases: `unverified`
 
-Sent by the web page after it returns to the same tab from the Microsoft-account check. The page makes the proof itself before leaving, keeps it in sessionStorage, and gives the check address only its SHA-256; when the check ends, the BlockBridge server holds the checked account under that hash for 3 minutes. A new connection that sends the proof gets verified if it matches (no code from msauth is needed); if it does not match or nothing is held, there is no reply (up to 10 times per connection). External clients have no use for it.
+Sent by the web page after it returns to the same tab from the Microsoft-account check. The page makes the proof itself before leaving, keeps it in sessionStorage, and gives the check address only its SHA-256; when the check ends, the BlockBridge server gives a one-time value (k) only to the browser that finished the check, after the # of the return address, and holds the checked account for 3 minutes under the hash combined with k. A new connection that sends both the proof and k gets verified if it matches (no code from msauth is needed); if it does not match or nothing is held, there is no reply (up to 10 times per connection). External clients have no use for it.
 
 | Field | Type | Required | Constraints | Description |
 | --- | --- | --- | --- | --- |
 | `r` | string (`string`) | Required | max 43 chars / pattern `^[A-Za-z0-9_-]{43}$` | One-time proof (43 base64url characters) |
+| `k` | string (`string`) | Required | max 43 chars / pattern `^[A-Za-z0-9_-]{43}$` | One-time value given only to the browser that finished the check (43 base64url characters) |
 
 Example:
 
 ```json
-{"t":"msdone","r":"q8xY2mN0pL4tR7vW1zA3cE5gI9kO6sU-bD_fH2jK4lM"}
+{"t":"msdone","r":"q8xY2mN0pL4tR7vW1zA3cE5gI9kO6sU-bD_fH2jK4lM","k":"Zt5rB8nV1cX4mK7jH0gF3dS6aQ9wE2yU-oP_iL5kJ8h"}
 ```
 
 ### `verified` — BlockBridge server → client
 
 Phases: `unverified`
 
-Account check complete. This device key is now registered to that account (UUID) (only for this connection if remember:false).
+Genuine account confirmed. This device key is now registered to that account (UUID) (with remember:false it is not stored, only kept in BlockBridge server memory for a while).
 
 | Field | Type | Required | Constraints | Description |
 | --- | --- | --- | --- | --- |
@@ -591,7 +606,7 @@ Example:
 
 Phases: `idle`
 
-Authenticated account. servers follows.
+Authenticated account. `servers` follows.
 
 | Field | Type | Required | Constraints | Description |
 | --- | --- | --- | --- | --- |
@@ -607,12 +622,12 @@ Example:
 
 Phases: `idle` `claim`
 
-Minecraft servers the plugin reports this account is currently on. Sent when it changes and every 5 seconds.
+The Minecraft server the plugin reports this account is currently on (the most recently joined one if there are several). Sent when you enter the list and when it changes.
 
 | Field | Type | Required | Constraints | Description |
 | --- | --- | --- | --- | --- |
-| `s` | array (`array`) | Required | max 100 items / items: { i: entry id (opaque, differs per connection), n: server name, c: players online, k: 1 = approved before / 0 = first time } | Server list |
-| `sel` | string (`string`) | Required | max 16 chars | Entry id of the server used last (empty string if none) |
+| `s` | array (`array`) | Required | max 100 items / items: { i: entry id (opaque, differs per connection), n: Minecraft server name, c: players online, k: 1 = approved before / 0 = first time } | List of Minecraft servers |
+| `sel` | string (`string`) | Required | max 16 chars | Entry id of the Minecraft server used last (empty string if none) |
 
 Example:
 
@@ -624,11 +639,11 @@ Example:
 
 Phases: `idle`
 
-Choose a server. hello follows directly if it was approved before; claim if it is the first time.
+Choose a Minecraft server. hello follows directly if it was approved before; claim if it is the first time. If the entry is no longer in the list, the updated `servers` arrives.
 
 | Field | Type | Required | Constraints | Description |
 | --- | --- | --- | --- | --- |
-| `i` | string (`string`) | Required | max 16 chars | Entry id from servers |
+| `i` | string (`string`) | Required | max 16 chars | Entry id from `servers` |
 
 Example:
 
@@ -640,12 +655,12 @@ Example:
 
 Phases: `claim`
 
-Server seen for the first time: show the server and player names and ask the user to allow or deny (whether the microphone may be handed to it).
+Minecraft server seen for the first time: show the Minecraft server name and the player name and ask the user to allow or deny (whether the microphone may be handed to it). Without an answer within claimTtlMs, denied arrives.
 
 | Field | Type | Required | Constraints | Description |
 | --- | --- | --- | --- | --- |
-| `server` | string (`string`) | Required | max 40 chars | Server name |
-| `player` | string (`string`) | Required | max 24 chars | Player name on that server |
+| `server` | string (`string`) | Required | max 40 chars | Minecraft server name |
+| `player` | string (`string`) | Required | max 24 chars | Player name on that Minecraft server |
 | `stok` | string (`string`) | Required | max 32 chars | Confirmation token of this connection — send it back unchanged in allow/deny |
 
 Example:
@@ -658,7 +673,7 @@ Example:
 
 Phases: `claim`
 
-Allow. This device remembers the server and connects right away.
+Allow. This device remembers the Minecraft server and connects right away.
 
 | Field | Type | Required | Constraints | Description |
 | --- | --- | --- | --- | --- |
@@ -704,7 +719,7 @@ Example:
 
 Phases: `idle` `claim`
 
-Denied or timed out (or another device of the same person is confirming that server). Back to the list.
+Denied or timed out (or another device of the same person is confirming that Minecraft server). Back to the list.
 
 No fields
 
@@ -718,12 +733,12 @@ Example:
 
 Phases: `idle` `claim` `live`
 
-Connected to the server's voice.
+Connected to the voice of the Minecraft server.
 
 | Field | Type | Required | Constraints | Description |
 | --- | --- | --- | --- | --- |
 | `sid` | integer (`int`) | Required | 1–65000 | My connection number |
-| `server` | string (`string`) | Required | max 40 chars | Server name |
+| `server` | string (`string`) | Required | max 40 chars | Minecraft server name |
 | `name` | string (`string`) | Required | max 24 chars | My player name |
 | `role` | enum (`enum`) | Required | `both` · `talk` · `listen` · `none` | Role of this device |
 | `multi` | boolean (`bool`) | Required | — | true = another device of the same person is already connected, so this one only got the roles that device does not hold |
@@ -742,7 +757,7 @@ My state (only when it changes).
 
 | Field | Type | Required | Constraints | Description |
 | --- | --- | --- | --- | --- |
-| `online` | boolean (`bool`) | Required | — | Whether I am in the game |
+| `online` | boolean (`bool`) | Required | — | Whether the player is in the game. When the player leaves the game this becomes false and the connection stays open (the next reconnect starts from the list) |
 | `name` | string (`string`) | Required | max 24 chars | Player name |
 | `kind` | enum (`enum`) | Required | `web` · `mod` | Client kind of this device |
 | `role` | enum (`enum`) | Required | `both` · `talk` · `listen` · `none` | Role of this device |
@@ -752,8 +767,8 @@ My state (only when it changes).
 | `cast` | array (`array`) | Required | max 20 items / items: channel name | Channels I talk to |
 | `hear` | array (`array`) | Required | max 20 items / items: channel name | Channels I listen to |
 | `room` | string (`string`) | Required | max 24 chars | Channel audible only among people in it (empty string if none) |
-| `range` | integer (`int`) | Required | 0–128 | Server default distance (blocks) |
-| `earphones` | boolean (`bool`) | Required | — | Whether the server owner turned on "earphones required". If true, the client asks the user to confirm they are wearing earphones on every connection before sending microphone audio (listening works before confirming; the answer is not stored) |
+| `range` | integer (`int`) | Required | 0–128 | Default distance of the Minecraft server (blocks) |
+| `earphones` | boolean (`bool`) | Required | — | Whether the Minecraft server owner turned on "earphones required". If true, the client asks the user to confirm they are wearing earphones on every connection before sending microphone audio (listening works before confirming; the answer is not stored) |
 
 Example:
 
@@ -765,14 +780,14 @@ Example:
 
 Phases: `live`
 
-A person connected to the same server voice (each time someone joins).
+A person connected to the voice of the same Minecraft server. On connecting you get one for everyone already there, then one each time someone joins. This device itself also arrives once (its sid equals the sid in hello).
 
 | Field | Type | Required | Constraints | Description |
 | --- | --- | --- | --- | --- |
 | `sid` | integer (`int`) | Required | 1–65000 | Connection number |
 | `name` | string (`string`) | Required | max 24 chars | Player name |
-| `same` | boolean (`bool`) | Required | — | true = another device of mine (do not show it in the list) |
-| `dev` | string (`string`) | Optional | max 40 chars | Only when same: name of that device ('웹' or '모드(\<name>)') |
+| `same` | boolean (`bool`) | Required | — | true = this device itself or another device of mine (keep it out of the list) |
+| `dev` | string (`string`) | Optional | max 40 chars | Only for another device of mine: its label ('웹' for web, or '모드(name)' for a mod) |
 
 Example:
 
@@ -881,7 +896,7 @@ Example:
 
 Phases: `live`
 
-Leave the server voice and go back to the list (closes with 4418; authentication is kept). Reconnect with fresh:true.
+Leave the voice of the Minecraft server and go back to the list (closes with 4418; authentication is kept). Reconnect with fresh:true.
 
 No fields
 
@@ -1214,7 +1229,7 @@ Example:
 | Frame duration | 20 ms (320 samples) |
 | Frame size | 320 bytes |
 
-Send frames only while talking. Received frames already have distance, channel and per-person volume applied, so play them as they are.
+Send frames only while talking. Frames sent when you cannot talk (`speak` in `me` is `false` and `cast` is empty, the role is `listen` or `none`, or the plugin is not reporting) are dropped without a reply. Received frames already have distance, channel and per-person volume applied, so play them as they are.
 
 ### Binary message type 1 — Client → BlockBridge server (323 bytes)
 
@@ -1247,16 +1262,16 @@ Refused connections get an HTTP status; failures after connecting get a WebSocke
 | Code | Name | Meaning | Reconnect |
 | --- | --- | --- | --- |
 | 4400 | `bad` | The first message was invalid (format, fields, or Origin does not match client) | After fixing it |
-| 4401 | `auth-timeout` | auth did not arrive within 5 seconds | Immediately |
-| 4408 | `auth-failed` | Device check failed (wrong signature, expired challenge, unknown device, different public key, device kind differs from registration, or wrong pair request signature). For an unknown device, delete the key and register again | With a new key |
-| 4409 | `replaced` | The same device reconnected from the same IP and replaced this connection | No |
-| 4410 | `server-off` | The Minecraft server shut down | After the server is back |
-| 4412 | `code-expired` | The verification address or push-to-talk pair request expired | Immediately (new code) |
-| 4414 | `busy` | Too many connection requests or signature failures | After a while |
+| 4401 | `auth-timeout` | auth did not arrive within authWaitMs | Immediately |
+| 4408 | `auth-failed` | Device check failed (wrong signature, expired challenge, unknown device, different public key, device kind differs from registration, wrong pair request signature). A device that was unregistered, or whose registration was removed after long disuse, is also unknown. If the device is unknown, delete the key and register again | With a new key |
+| 4409 | `replaced` | A new connection with the same device key replaced this one (reconnected from the same IP) | No |
+| 4410 | `server-off` | The Minecraft server shut down | After the Minecraft server is back |
+| 4412 | `code-expired` | The verification address or the push-to-talk pair request expired. Also when vauth was not sent within vauthWaitMs after keyok | Immediately (new code) |
+| 4414 | `busy` | Too many connection requests, signature failures or new devices waiting for verification | After a while |
 | 4416 | `unlinked` | This device was unregistered (for push-to-talk devices also when the pairing was removed or the pair request was rejected in the voice web page, or the same person paired a new device) | With a new key |
 | 4417 | `cloned` | The same device key was used from two different IPs at the same time: both were disconnected and the device was unregistered | With a new key, verify again |
-| 4418 | `left` | Left the server voice (back to the list) | Immediately (fresh:true) |
-| 4419 | `too-many-devices` | This account already has 2 devices connected to this server | After disconnecting another device |
+| 4418 | `left` | Left the voice of the Minecraft server (back to the list): leave was sent, or the player entered /bb voice unlink in the game | Immediately (fresh:true) |
+| 4419 | `too-many-devices` | This account already has as many devices as allowed (devicesPerPlayer) connected to this Minecraft server | After disconnecting another device |
 | 4420 | `maintenance` | BlockBridge is under maintenance or temporarily closed | After maintenance ends |
 | 4426 | `version` | Unsupported protocol version | After updating the client |
 
@@ -1278,19 +1293,21 @@ Refused connections get an HTTP status; failures after connecting get a WebSocke
 | `signFailIpMax` | 20 | Signature failures allowed from the same IP within the window below |
 | `signFailWindowMs` | 600000 | Window in which signature failures are counted |
 | `upgradesPerIpPerMin` | 60 | WebSocket connection requests from the same IP (per minute) |
-| `sessionsPerIpPerMin` | 20 | New voice sessions opened from the same IP (per minute) |
+| `sessionsPerIpPerMin` | 20 | How often one IP may start verification with a new device key (per minute; 4414 beyond that). Reconnects of registered devices are not counted |
+| `unverifiedPerNet` | 5 | New device connections that may wait for game-address verification at the same time from one internet connection (one IPv4 address, /48 for IPv6; 4414 beyond that) |
 | `firstMsgMaxBytes` | 400 | Maximum size of the auth and sign messages |
 | `textMaxBytes` | 300 | Maximum size of any other text (JSON) message |
-| `cmdPer10s` | 20 | Commands after connecting (role, leave, unlink) per 10 seconds |
+| `cmdPer10s` | 20 | Commands after connecting (per 10 seconds; role, hud, leave, unlink and the push-to-talk device messages combined). Extra ones are dropped |
 | `pvPerSec` | 12 | Per-person volume changes (pv) per second |
 | `lvlPerSec` | 6 | Microphone input meter level messages (lvl) per second (extra ones are dropped; about 4 per second, only on change, is normal) |
 | `framesPerSec` | 60 | Audio frames sent per second (extra frames are dropped; 50 is normal for 20 ms frames) |
-| `devicesPerPlayer` | 2 | Devices one person (Minecraft account) can connect to one server at the same time (web and mods combined). A third one is refused |
+| `devicesPerPlayer` | 2 | Devices one person (Minecraft account) can connect to one Minecraft server at the same time (web and mods combined). Any further device is refused with 4419 |
+| `vauthWaitMs` | 60000 | How long the BlockBridge server waits for vauth after keyok (4412 after that) |
 | `vauthTtlMs` | 120000 | Lifetime of a game-address verification code |
 | `claimTtlMs` | 20000 | Time to wait for the user to approve a Minecraft server seen for the first time |
 | `probeMs` | 3000 | When the same device key connects from another IP, time spent checking whether the earlier connection is still alive |
 | `pingMs` | 25000 | Interval of WebSocket pings sent by the BlockBridge server (no answer = disconnect) |
-| `pttPerPlayer` | 1 | Push-to-talk devices one person (Minecraft account) can register (push-to-talk helper and PC app combined). They are not audio devices, so they do not count toward devicesPerPlayer (2 audio devices). Pairing a new one unregisters the previous one (4416) |
+| `pttPerPlayer` | 1 | Push-to-talk devices one person (Minecraft account) can register (push-to-talk helper and PC app combined). They are not audio devices, so they do not count toward devicesPerPlayer (the audio device limit). Pairing a new one unregisters the previous one (4416) |
 | `pttPairTtlMs` | 600000 | Lifetime of a push-to-talk pair request (single use). It must be confirmed in the voice web page within this time (including time spent signing in). After that the device connection gets 4412 |
 | `pttReqPerConn` | 10 | Pair requests one voice web connection can check (pttreq, pttpair) |
 | `pttPerSec` | 20 | ptt messages a helper can send per second (extra messages are dropped) |
@@ -1301,8 +1318,9 @@ What happens when a limit is exceeded:
 
 - If `auth` or `sign` is larger than `firstMsgMaxBytes` or does not match the definition, the connection closes with 4400. If `auth` does not arrive within `authWaitMs` it closes with 4401; if `sign` does not arrive within the challenge lifetime, 4408.
 - Any other text message larger than `textMaxBytes`, with an unknown type, field or value, or not valid in the current phase, is dropped without a reply.
-- Messages and audio frames over `cmdPer10s`, `pvPerSec`, `framesPerSec` or `pttPerSec` are also dropped without a reply.
-- When signature failures exceed `signFailMax` (same device key) or `signFailIpMax` (same IP), connections close with 4414 until `signFailWindowMs` has passed. Opening more than `sessionsPerIpPerMin` new voice sessions from the same IP also gets 4414.
+- Messages and audio frames over `cmdPer10s`, `pvPerSec`, `lvlPerSec`, `framesPerSec` or `pttPerSec` are also dropped without a reply.
+- When signature failures exceed `signFailMax` (same device key) or `signFailIpMax` (same IP), connections close with 4414 until `signFailWindowMs` has passed. Starting verification of new devices more than `sessionsPerIpPerMin` times from the same IP, or having more than `unverifiedPerNet` new devices waiting for verification on one internet connection, also gets 4414.
+- If `vauth` is not sent within `vauthWaitMs` after `keyok`, the connection closes with 4412. After `vauth`, it closes with 4412 once the `ttl` seconds in the reply have passed.
 - WebSocket connection requests from the same IP beyond `upgradesPerIpPerMin` get HTTP 429.
 - When reconnecting, do not retry immediately: start at about one second and increase the wait (exponential backoff).
 
@@ -1314,7 +1332,7 @@ What happens when a limit is exceeded:
 - **Never use the same key in two places.** If the same device key connects from two different IPs at the same time, both are disconnected and the device is unregistered (4417). Reconnecting from the same IP replaces the earlier connection (4409).
 - **After unregistering** (`unlink`, 4416) or receiving 4417, delete the stored key. Next time, start over with a new key.
 - A mod must not send Origin, and must connect only to Minecraft servers the user chose. Never pass the approval step (`claim`) automatically.
-- If game chat shows a device connection you do not recognize, `/bb voice unlink` disconnects every voice device connected to that Minecraft server.
+- If game chat shows a device connection you do not recognize, `/bb voice unlink` disconnects all of your voice devices connected to that Minecraft server (4418). The next time you choose that Minecraft server, approval starts again from `claim`.
 - **Sign only this protocol's signed texts (`bb-voice-v1|…`, `bb-voice-v1-pair|…`) with the device key.** Do not use the key for anything else or share it with other programs or mods. Create a separate key per mod (program) and per installation.
 - **Compute the host in the signed text from the address you connected to.** Never insert a value received from the BlockBridge server or anywhere else.
 - Always connect to the public endpoint over `wss://` (TLS). Use `ws://` only for a test BlockBridge server on your own PC.
@@ -1347,10 +1365,11 @@ URI uri = URI.create("wss://voice.blockbrg.com/voice/v1/ws");
 WebSocket ws = HttpClient.newHttpClient().newWebSocketBuilder()
     .buildAsync(uri, listener).join();
 ws.sendText("{\"t\":\"auth\",\"v\":1,\"client\":\"mod\",\"mod\":\"MyVoice\",\"ver\":\"1.0.0\",\"kid\":\"" + kid + "\",\"fresh\":true}", true);
-// listener: on challenge send sign; then handle text messages per the tables and play binary frames (type 2)
+// listener: on challenge send sign (with pub: required for a key used for the first time); then handle text messages per the tables and play binary frames (type 2)
+// onText and onBinary may deliver one message in several parts: collect until last is true, and call ws.request(1) every time
 ```
 
-With `SHA256withECDSA` (DER format) the BlockBridge server rejects the signature. Always send the P1363 format (64 bytes).
+With `SHA256withECDSA` (DER format) the BlockBridge server rejects the signature (4400). Always send the P1363 format (64 bytes).
 
 ## Versioning
 

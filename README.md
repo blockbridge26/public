@@ -22,7 +22,7 @@ Everything in this repository is generated automatically from the BlockBridge so
 | [voice-api/](voice-api/) | Voice public API: per-version documentation, AI skill file, changelog and runnable examples. Current version: [v1](voice-api/v1/) | CC BY 4.0 (examples: MIT) |
 | [resourcepack/](resourcepack/) | Default resource pack files (coming soon) | MIT |
 | [shaders/](shaders/) | Default shader files (coming soon) | MIT |
-| [plugin/](plugin/) | The BlockBridge server plugin (BlockBridge.jar) and its SHA-256 — free for anyone, source not published | Free to use (see plugin/README.md) |
+| [plugin/](plugin/) | The BlockBridge plugin for Minecraft servers (BlockBridge.jar) and its SHA-256 — free for anyone, source not published | Free to use (see plugin/README.md) |
 | [waiting-room/](waiting-room/) | Source of the BlockBridge waiting room: our changes to NanoLimbo as one patch, and how to build it | GPL-3.0 |
 
 For the voice API, read in this order:
