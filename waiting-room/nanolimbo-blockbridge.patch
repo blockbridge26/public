@@ -1620,13 +1620,15 @@ index ff88114..d68f390 100644
   */
  
  package ua.nanit.limbo.protocol.registry;
-@@ -94,7 +97,8 @@ public enum Version {
+@@ -94,7 +97,10 @@ public enum Version {
      V26_1(775, "26.1"),
      // 26.1.1-26.1.2 has same protocol number
      V26_2(776, "26.2"),
 -    V26_3(777, "26.3");
 +    V26_3(777, "26.3"),
-+    V26_4(778, "26.4");
++    V26_4(778, "26.4"),
++    // BlockBridge: 26.4.1 changed only two client-to-server play/config payloads the waiting room ignores
++    V26_4_1(779, "26.4.1");
  
      private static final Map<Integer, Version> VERSION_MAP;
      private static final Version MAX;
@@ -2036,7 +2038,7 @@ index 0000000..821bf0d
 +    public QueueControl(LimboServer server) { this.server = server; }
 +
 +    public static String keyOf(ClientConnection c) {
-+        String host = String.valueOf(c.getVirtualHost()).split("\0")[0].toLowerCase(Locale.ROOT);
++        String host = String.valueOf(c.getVirtualHost()).split("[\0?]")[0].toLowerCase(Locale.ROOT);
 +        if (host.endsWith(".")) host = host.substring(0, host.length() - 1);
 +        return String.valueOf(c.getUsername()).toLowerCase(Locale.ROOT) + "|" + host;
 +    }
