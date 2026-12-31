@@ -18,7 +18,7 @@ The same plugin file that the BlockBridge PC app puts into a Minecraft server.
 | [BlockBridge.jar](BlockBridge.jar) | The plugin file. Put it in the `plugins` folder of a Paper, Purpur or Folia Minecraft server |
 | [BlockBridge.jar.sha256](BlockBridge.jar.sha256) | SHA-256 value for checking the file |
 
-SHA-256: `ba177f21a5d2ed8e933845057dc0f2bdbc73d327e25b02ccc57a61a56b0b52ea`
+SHA-256: `cdaffb9c8c3e7baf063a21548b79f834c72e70978bbdd2e560d3b10b88bdaf3f`
 
 To check that your download is the same file:
 
