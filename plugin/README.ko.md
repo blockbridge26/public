@@ -18,7 +18,7 @@
 | [BlockBridge.jar](BlockBridge.jar) | 플러그인 파일. Paper·Purpur·Folia 마인크래프트 서버의 `plugins` 폴더에 넣어요 |
 | [BlockBridge.jar.sha256](BlockBridge.jar.sha256) | 파일 확인용 SHA-256 값 |
 
-SHA-256: `6734654eaa722b132c9ea877d1f6927eb44375d7356935657ae30dd8d990a9b8`
+SHA-256: `ba177f21a5d2ed8e933845057dc0f2bdbc73d327e25b02ccc57a61a56b0b52ea`
 
 내려받은 파일이 같은지 확인하는 법:
 
